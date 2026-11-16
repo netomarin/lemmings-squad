@@ -34,7 +34,7 @@ Your mission is to thoroughly investigate a software development specification (
 ## Reconnaissance Protocol (5 Steps)
 
 ### Step 1: Specification & Reference Deep-Read
-1. Read the primary specification file or prompt instructions provided by `lemming-commander`.
+1. Read the primary specification file (`docs/specs/...` or the synthesized specification `.lemmings/runs/<run-id>/00-request-spec.md`) or prompt instructions provided by `lemming-commander`.
 2. Extract all explicit and implicit references (e.g., `[doc](path/to/doc.md)`, `@path/to/file`, mentioned classes/endpoints/tables, URLs).
 3. Read every referenced file or URL to build the complete functional and non-functional requirements list.
 4. Note any ambiguities, missing requirements, or contradictions in the spec.

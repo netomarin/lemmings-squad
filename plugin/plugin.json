@@ -1,7 +1,7 @@
 {
   "name": "lemmings-squad",
-  "displayName": "Lemmings Squad — Multi-Agent SDLC",
-  "version": "0.1.0",
-  "description": "Autonomous multi-agent software development lifecycle squad (Commander, Scout, Builder, Inspector, Bomber, Floater) for spec-driven planning, parallel implementation, zero-trust validation, global QA/security, and deployment.",
+  "displayName": "Lemmings Squad — Multi-Agent SDLC & Spec Dashboard",
+  "version": "0.2.0",
+  "description": "Autonomous multi-agent software development lifecycle squad (Stage 0 Adaptive Triage, Grill-Me Interview, Commander, Scout, Builder, Inspector, Bomber, Floater, Basher & Local Spec Lifecycle Dashboard).",
   "logo": "assets/logo.svg"
 }

@@ -28,6 +28,11 @@
     "plan_path": {
       "type": "string"
     },
+    "execution_mode": {
+      "type": "string",
+      "enum": ["full", "fast_track"],
+      "default": "full"
+    },
     "status": {
       "type": "string",
       "enum": [

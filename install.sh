@@ -126,15 +126,24 @@ if [[ -n "${TARGET_REPO}" ]]; then
     exit 1
   fi
   REPO_AGENTS_DIR="${TARGET_REPO}/_agents"
-  mkdir -p "${REPO_AGENTS_DIR}/agents" "${REPO_AGENTS_DIR}/skills"
+  mkdir -p "${REPO_AGENTS_DIR}/agents" "${REPO_AGENTS_DIR}/skills" "${REPO_AGENTS_DIR}/rules"
   cp -R "${PLUGIN_SRC}/agents/"* "${REPO_AGENTS_DIR}/agents/"
   cp -R "${PLUGIN_SRC}/skills/"* "${REPO_AGENTS_DIR}/skills/"
+  cp -R "${PLUGIN_SRC}/rules/"* "${REPO_AGENTS_DIR}/rules/"
   echo "==> [OK] Installed Lemmings Squad into target repository: ${REPO_AGENTS_DIR}"
+fi
+
+# Ensure global workspace registry directory (~/.lemmings) exists for the Dashboard
+LEMMINGS_HOME="${HOME}/.lemmings"
+mkdir -p "${LEMMINGS_HOME}"
+if [[ ! -f "${LEMMINGS_HOME}/workspaces.json" ]]; then
+  printf '{\n  "workspaces": []\n}\n' > "${LEMMINGS_HOME}/workspaces.json"
 fi
 
 echo ""
 echo "Lemmings Squad installed successfully!"
 echo "  - Plugin path:      ${TARGET_PLUGIN_DIR}"
 echo "  - Available agents: lemming-commander, lemming-scout, lemming-builder, lemming-inspector, lemming-bomber, lemming-floater, lemming-basher"
-echo "  - Available skills: lemmings-orchestrate, lemmings-init"
-echo "  - CLI binary:       ${REPO_ROOT}/bin/lemmings"
+echo "  - Available skills: lemmings-intake, lemmings-orchestrate, lemmings-init"
+echo "  - CLI binary:       ${LOCAL_BIN_DIR}/lemmings (source: ${REPO_ROOT}/bin/lemmings)"
+echo "  - Local Dashboard:  lemmings dashboard --all-workspaces"

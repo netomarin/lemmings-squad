@@ -19,15 +19,16 @@ O **Lemmings Squad** nasce para resolver exatamente esse problema no **Google An
 
 ## 2. O Que é o Lemmings Squad? (Skills, Protocolo e Esquadrão)
 
-O **Lemmings Squad** é um pacote nativo para o Google Antigravity composto por **2 Skills de orquestração**, **1 Regra de Protocolo Zero-Friction**, **7 Subagentes especializados**, **1 CLI (`lemmings`)** e **1 Sidecar reativo opcional (`lemmings-watcher`)**.
+O **Lemmings Squad** é um pacote nativo para o Google Antigravity composto por **3 Skills de orquestração e triagem**, **1 Regra de Protocolo Zero-Friction**, **7 Subagentes especializados**, **1 CLI (`lemmings`)** e **1 Sidecar reativo opcional (`lemmings-watcher`)**.
 
 ### 2.1. As Skills e o Protocolo
 
 | Componente | Arquivo | Papel no Ecossistema |
 | :--- | :--- | :--- |
-| **`lemmings-orchestrate`** | [`plugin/skills/lemmings-orchestrate/SKILL.md`](plugin/skills/lemmings-orchestrate/SKILL.md) | Skill principal que conduz a máquina de estados do ciclo de desenvolvimento (Stages 1 a 6), desde a leitura da especificação até a execução paralela em ondas (*Waves*), auditoria *Zero-Trust*, QA/AppSec com *Auto-Healing* e deploy em homologação. |
+| **`lemmings-intake`** | [`plugin/skills/lemmings-intake/SKILL.md`](plugin/skills/lemmings-intake/SKILL.md) | **Stage 0 (Triagem Adaptativa & Entrevista Grill-Me):** Avalia se o pedido precisa do esquadrão ou se é simples demais (**`DIRECT`** no fluxo nativo do Antigravity), entrevista o usuário sem perguntar o que o código já responde e sintetiza `.lemmings/runs/<run-id>/00-request-spec.md`. |
+| **`lemmings-orchestrate`** | [`plugin/skills/lemmings-orchestrate/SKILL.md`](plugin/skills/lemmings-orchestrate/SKILL.md) | Skill principal que conduz a máquina de estados do ciclo de desenvolvimento (Stages 0 a 6, nos modos **`FAST_TRACK`** de 1 onda ou **`FULL_SQUAD`** multi-onda), com execução paralela, auditoria *Zero-Trust*, QA/AppSec com *Auto-Healing* e deploy em homologação. |
 | **`lemmings-init`** | [`plugin/skills/lemmings-init/SKILL.md`](plugin/skills/lemmings-init/SKILL.md) | Skill de inicialização e descoberta automática do repositório. Detecta a stack, comandos de QA/build, sinais de infraestrutura/secrets (`deploy_signals`) e aciona a construção guiada de pipelines CI/CD. |
-| **`lemmings-protocol`** | [`plugin/rules/lemmings-protocol.md`](plugin/rules/lemmings-protocol.md) | Regra de governança que garante **UX Zero-Friction** (o usuário interage apenas em linguagem natural), detecção automática de estado, padrão **File-First** e propriedade estrita de arquivos em execuções paralelas. |
+| **`lemmings-protocol`** | [`plugin/rules/lemmings-protocol.md`](plugin/rules/lemmings-protocol.md) | Regra de governança que garante **UX Zero-Friction** (o usuário interage apenas em linguagem natural, com ou sem spec prévia), triagem de complexidade (**Stage 0**), padrão **File-First** e propriedade estrita de arquivos em execuções paralelas. |
 
 ### 2.2. Os 7 Agentes do Esquadrão
 
@@ -45,13 +46,19 @@ Cada agente opera sob o princípio de **Privilégio Mínimo de Ferramentas e Esc
 
 ---
 
-## 3. Arquitetura do Fluxo de Execução (Máquina de Estados `00` a `08`)
+## 3. Arquitetura do Fluxo de Execução (Stage 0 Adaptativo + Máquina de Estados `00` a `08`)
 
-O ciclo de vida de cada execução (*run*) é gravado em `.lemmings/runs/<run-id>/` e segue 6 estágios bem definidos:
+Você **não precisa ter uma especificação escrita previamente** para usar o Lemmings Squad. O ciclo começa no **Stage 0 (`lemmings-intake`)**, que inspeciona o código primeiro (*Codebase First, Questions Second*), classifica a complexidade da alteração e decide entre 3 modos de atendimento:
+
+1. **Modo `DIRECT` (Fluxo Nativo do Antigravity — Sem Lemmings):** Se a alteração for simples e localizada (1–2 arquivos, baixo risco, sem necessidade de ondas paralelas), o agente identifica o mínimo necessário (arquivo + teste rápido) e deixa o Antigravity resolver diretamente no seu fluxo normal, sem burocracia.
+2. **Modo `FAST_TRACK` (Lemmings Enxuto — 1 Onda):** Para *bugfixes* ou pequenas features contidas em um único módulo (2–4 arquivos) que merecem auditoria *Zero-Trust* (`lemming-builder` + `lemming-inspector`), pulando o despacho de um `lemming-scout` separado.
+3. **Modo `FULL_SQUAD` (Lemmings Completo — Multi-Onda):** Para features novas, refatorações estruturais ou múltiplos *Bounded Contexts*, conduzindo uma entrevista estilo **`Grill-Me`** (com opções `(Recommended)`), sintetizando `.lemmings/runs/<run-id>/00-request-spec.md` e executando os Stages 1 a 6 completos:
 
 ```mermaid
 flowchart TD
-    Spec["📄 Especificação (Spec / RFC / Bugfix)"] --> Stage1["<b>Stage 1: Reconhecimento & Planejamento</b><br/>00-run-status.json<br/>🔍 lemming-scout → 01-scout-report.md<br/>📐 lemming-commander → 02-implementation-plan.md"]
+    Req["💬 Pedido no Chat ou 📄 Spec<br/>(Feature, Alteração ou Bugfix)"] --> Stage0{"<b>Stage 0: Triagem & Grill-Me</b><br/>(lemmings-intake: Codebase Pre-Check)"}
+    Stage0 -- "Trivial / 1-2 arquivos<br/>(Modo DIRECT)" --> Direct["⚡ <b>Fluxo Nativo Antigravity</b><br/>Executa o mínimo necessário + teste local<br/>(Sem overhead de subagentes)"]
+    Stage0 -- "Fast-Track ou Full Squad<br/>(Entrevista Grill-Me se necessário)" --> Stage1["<b>Stage 1: Spec Sintetizada & Planejamento</b><br/>00-run-status.json + 00-request-spec.md<br/>🔍 lemming-scout → 01-scout-report.md (Full)<br/>📐 lemming-commander → 02-implementation-plan.md"]
     Stage1 --> Gate1{"🚦 Human Approval Gate<br/>(Plano Aprovado?)"}
     Gate1 -- "Ajustes solicitados" --> Stage1
     Gate1 -- "'Aprovado, pode seguir'" --> Stage2["<b>Stage 2: Backlog DAG & Waves</b><br/>📋 03-backlog.json & 03-backlog.md<br/>(Validação de Grafo Acíclico e Colisão de Arquivos)"]
@@ -236,9 +243,10 @@ Você nunca precisa decorar nomes de scripts internos (`state_manager.py`, `veri
    > *"Configure o pipeline de CI e CD deste projeto com o Lemmings"*
    *(O `lemmings-init` analisa sua stack, detecta variáveis de ambiente/secrets no código e oferece a configuração guiada com o `lemming-basher`).*
 
-2. **Executar uma Especificação (SDD / Feature / Bugfix / Refatoração):**
+2. **Pedir uma Alteração ou Bugfix Conversacionalmente (Sem Spec Prévia) ou Executar uma Spec Formal:**
+   > *"Quero alterar a regra de expiração do token de refresh e adicionar bloqueio após 5 tentativas"*
    > *"Use o Lemmings para implementar a especificação em `docs/specs/billing/invoice-issuance.spec.md`"*
-   *(O `lemming-commander` inicializa a run, aciona o `lemming-scout` para gerar `01-scout-report.md`, elabora o `02-implementation-plan.md` e apresenta o plano para sua aprovação).*
+   *(No Stage 0, se for algo trivial, o Antigravity resolve direto (`DIRECT`). Se exigir o esquadrão e não houver spec, o `lemming-commander` investiga o código, entrevista você estilo `Grill-Me` sobre decisões abertas, gera `00-request-spec.md` + `02-implementation-plan.md` e apresenta para aprovação).*
 
 3. **Aprovar o Plano ou Retomar uma Run de Onde Parou:**
    > *"Aprovado, pode seguir com o Lemmings"*
@@ -270,7 +278,53 @@ lemmings approve --workspace /caminho/do/projeto
 
 # 5. Disparar uma nova run via agentapi com deploy final em staging
 lemmings run docs/specs/spec.md --workspace /caminho/do/projeto --deploy staging
+
+# 6. Abrir o Dashboard Local do Desenvolvedor (ou exportar HTML estático / JSON consolidando todos os projetos)
+lemmings dashboard --workspace /caminho/do/projeto --all-workspaces
+lemmings dashboard --workspace /caminho/do/projeto --export-html .lemmings/dashboard.html
 ```
+
+---
+
+### 7.4. Dashboard Local do Desenvolvedor & Diagnóstico do Ciclo de Vida da Spec (`lemmings dashboard`)
+
+O **Lemmings Squad** inclui um **Dashboard Web Local 100% nativo** ([`dashboard_server.py`](plugin/skills/lemmings-orchestrate/scripts/dashboard_server.py)) que consolida as entregas e métricas de qualidade de IA sem exigir nenhuma dependência externa (`pip` ou `npm` adicionais — utiliza apenas a biblioteca padrão do Python 3).
+
+#### Pré-requisitos para o Dashboard funcionar
+1. **Python 3.9+** instalado no sistema.
+2. Ter executado `./install.sh` (que instala o binário `~/.local/bin/lemmings` e inicializa o registro global de projetos em `~/.lemmings/workspaces.json`).
+   - *Dica:* Certifique-se de que `~/.local/bin` está no seu `PATH` (`export PATH="$HOME/.local/bin:$PATH"`), ou execute diretamente via `./bin/lemmings dashboard`.
+3. Sempre que uma run (`init-run` / `finalize-run`) ou uma alteração direta (`record-direct`) é executada em qualquer repositório, o caminho desse projeto é registrado automaticamente em `~/.lemmings/workspaces.json` e o índice `.lemmings/telemetry/runs-index.jsonl` é atualizado.
+
+#### Como Acessar o Dashboard
+
+```bash
+# Opção 1: Subir o servidor web local para o repositório atual (abre http://127.0.0.1:8765 automaticamente no navegador)
+lemmings dashboard
+
+# Opção 2: Consolidar TODOS os repositórios locais em que você já usou o Lemmings (com filtro por projeto na interface)
+lemmings dashboard --all-workspaces
+
+# Opção 3: Rodar em uma porta específica sem tentar abrir o navegador automaticamente (ideal para SSH / Cloudtop / containers)
+lemmings dashboard --all-workspaces --host 127.0.0.1 --port 9000 --no-browser
+
+# Opção 4: Gerar um arquivo HTML estático autocontido (1 único arquivo .html pronto para abrir ou compartilhar)
+lemmings dashboard --workspace /caminho/do/projeto --all-workspaces --export-html ./lemmings-dashboard.html
+
+# Opção 5: Obter todas as métricas e linhagens em JSON puro (para scripts, CI ou integrações)
+lemmings dashboard --workspace /caminho/do/projeto --all-workspaces --json
+```
+
+#### O que o Dashboard mede e exibe para o Desenvolvedor / Gestor
+
+| Métrica / Visão no Dashboard | O que significa e como é calculada |
+| :--- | :--- |
+| **Stories / Specs (*First-Time-Right — FTR*)** | Percentual de especificações/stories que foram concluídas na **1ª execução** sem exigir revisões de plano, sem gerar corridas posteriores de refinamento/bugfix e sem exigir edição manual do código pelo dev após a run. |
+| **Taxa de Recusa de Sugestões da IA (`Grill-Me` & Plano)** | Mede quantas recomendações `(Recommended)` feitas pela IA durante a entrevista `Grill-Me` foram recusadas/alteradas pelo dev (`suggestions_rejected / suggestions_offered`), além de quantas vezes o dev pediu ajustes no `02-implementation-plan.md` antes de aprovar (`plan_revisions`). |
+| **Linhagem de Iterações & Bugs Pós-Spec (`spec_lineage_id`)** | Agrupa automaticamente a entrega inicial (`initial_delivery`) com qualquer execução posterior na mesma spec ou nos mesmos arquivos, separando **Refinamentos de Escopo** (`spec_refinement`) de **Correções de Bugs Pós-Entrega** (`post_delivery_bugfix` — inclusive fixes rápidos feitos no modo `DIRECT`). |
+| **Qualidade Zero-Trust Interna (`Inspector` & `Bomber`)** | Mostra a taxa de tasks aprovadas de primeira pelo `lemming-inspector` (`first_pass_inspector_rate`) sem precisar de retries do `lemming-builder`, e quantas *Hotfix Waves* foram acionadas pelo `lemming-bomber`. |
+| **Retrabalho Manual no Git (`Human Code Churn`)** | Compara os hashes SHA-256 dos arquivos no exato momento em que os agentes finalizaram a entrega (`delivered_file_hashes`) com o estado atual no repositório, identificando se o dev precisou editar arquivos manualmente após o término da run (`human_modified_files`). |
+| **Dossiê "O Que Foi Criado & Como Foi Resolvido"** | Linha do tempo interativa de cada Spec mostrando todas as execuções da linhagem (`full`, `fast_track` e `direct`), o resumo da solução implementada, as tarefas por onda e os arquivos impactados. |
 
 ---
 
@@ -283,10 +337,14 @@ Cada execução mantém uma trilha de auditoria clara e determinística dentro d
 ├── config.yaml                                    # Configuração de QA, retries e política de deploy
 ├── config.json                                    # Espelho JSON da configuração
 ├── cicd-pipeline-report.md                        # Relatório de CI/CD e Pre-Flight gerado pelo lemming-basher
-├── templates/                                     # (Opcional) Templates customizados de relatórios 01..08
+├── telemetry/
+│   ├── runs-index.jsonl                           # Índice canônico de runs, linhagem de specs e KPIs (Enterprise-Ready)
+│   └── direct-runs.jsonl                          # Histórico de alterações simples resolvidas no modo DIRECT
+├── templates/                                     # (Opcional) Templates customizados de relatórios 00..08
 └── runs/
     └── 20261006-invoice-issuance/
-        ├── 00-run-status.json                     # Estado global da máquina de estados da run
+        ├── 00-run-status.json                     # Estado global, linhagem da spec, recusas Grill-Me e hashes Git
+        ├── 00-request-spec.md                     # (Opcional) Spec sintetizada a partir da entrevista Grill-Me
         ├── 01-scout-report.md                     # Diagnóstico profundo da spec, arquitetura e impactos
         ├── 02-implementation-plan.md              # Plano arquitetural e estratégia de Waves (Human Gate)
         ├── 03-backlog.json                        # DAG determinístico de Waves e Tasks (validado por schema)

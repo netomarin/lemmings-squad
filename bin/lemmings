@@ -102,6 +102,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "run_id": status_data.get("run_id", run_dir.name),
         "run_dir": str(run_dir),
         "spec_source": status_data.get("spec_source", ""),
+        "execution_mode": status_data.get("execution_mode", "full"),
         "current_step": status_data.get("current_step", "UNKNOWN"),
         "status": status_data.get("status", "UNKNOWN"),
         "deploy_target": status_data.get("deploy_target", "none"),
@@ -117,6 +118,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     print(f"=== Lemmings Squad Run: {payload['run_id']} ===")
     print(f"  Spec:         {payload['spec_source']}")
+    print(f"  Mode:         {payload['execution_mode']}")
     print(f"  Current Step: {payload['current_step']}")
     print(f"  Status:       {payload['status']}")
     print(f"  Deploy Env:   {payload['deploy_target']}")
@@ -188,14 +190,24 @@ def cmd_approve(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
     spec_arg = args.spec
+    mode_arg = getattr(args, "mode", "auto") or "auto"
     extra_flags: List[str] = []
+    if mode_arg != "auto":
+        extra_flags.append(f"em modo '{mode_arg}'")
     if args.deploy and args.deploy != "none":
         extra_flags.append(f"com deploy final no ambiente '{args.deploy}'")
     if args.auto_approve:
         extra_flags.append("com aprovação automática (auto_approve=true)")
 
     suffix = (" " + ", ".join(extra_flags)) if extra_flags else ""
-    prompt = f"Use o Lemmings Squad para implementar a especificação '{spec_arg}' no repositório {workspace}{suffix}."
+    spec_candidate = workspace / spec_arg
+    if spec_candidate.is_file():
+        prompt = f"Use o Lemmings Squad para implementar a especificação '{spec_arg}' no repositório {workspace}{suffix}."
+    else:
+        prompt = (
+            f"Avalie a seguinte alteração/solicitação no repositório {workspace} (usando Stage 0 / lemmings-intake "
+            f"para triar complexidade, entrevistar se necessário e executar{suffix}): {spec_arg}"
+        )
 
     agentapi_bin = shutil.which("agentapi")
     dispatched = False
@@ -214,6 +226,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "ok": True,
                 "workspace": str(workspace),
                 "spec": spec_arg,
+                "mode": mode_arg,
                 "deploy": args.deploy,
                 "auto_approve": bool(args.auto_approve),
                 "agentapi_dispatched": dispatched,
@@ -225,6 +238,43 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    workspace = Path(args.workspace).resolve()
+    script_candidates = [
+        Path.home()
+        / ".gemini"
+        / "config"
+        / "plugins"
+        / "lemmings-squad"
+        / "skills"
+        / "lemmings-orchestrate"
+        / "scripts"
+        / "dashboard_server.py",
+        Path(__file__).resolve().parent.parent
+        / "plugin"
+        / "skills"
+        / "lemmings-orchestrate"
+        / "scripts"
+        / "dashboard_server.py",
+    ]
+    dash_script = next((p for p in script_candidates if p.exists()), None)
+    if not dash_script:
+        print(json.dumps({"ok": False, "error": "dashboard_server.py not found."}), file=sys.stderr)
+        return 1
+
+    cmd = [sys.executable, str(dash_script), "--workspace", str(workspace), "--host", args.host, "--port", str(args.port)]
+    if args.all_workspaces:
+        cmd.append("--all-workspaces")
+    if args.no_browser:
+        cmd.append("--no-browser")
+    if args.export_html:
+        cmd.extend(["--export-html", args.export_html])
+    if args.json:
+        cmd.append("--json")
+    proc = subprocess.run(cmd, check=False)
+    return proc.returncode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -276,14 +326,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--dry-run", action="store_true", help="Do not invoke agentapi binary")
     p_app.set_defaults(func=cmd_approve)
 
-    p_run = sub.add_parser("run", help="Trigger a Lemmings Squad run for a specification")
-    p_run.add_argument("spec", help="Path to the spec file or feature description")
+    p_run = sub.add_parser("run", help="Trigger a Lemmings Squad run for a specification or natural-language request")
+    p_run.add_argument("spec", help="Path to the spec file OR natural-language change/bugfix description")
     p_run.add_argument("--workspace", default=".", help="Target repository root")
+    p_run.add_argument(
+        "--mode",
+        default="auto",
+        choices=["auto", "full", "fast_track", "direct"],
+        help="Execution mode: auto (Stage 0 triage), full, fast_track, or direct",
+    )
     p_run.add_argument("--deploy", default="none", choices=["none", "test", "staging", "homolog"])
     p_run.add_argument("--auto-approve", action="store_true", help="Enable autonomous plan approval")
     p_run.add_argument("--model", default="inherit", choices=["inherit", "pro", "flash", "flash_lite"])
     p_run.add_argument("--dry-run", action="store_true", help="Do not invoke agentapi binary")
     p_run.set_defaults(func=cmd_run)
+
+    p_dash = sub.add_parser(
+        "dashboard",
+        help="Start the local Lemmings Developer & Spec Lifecycle Dashboard (or export static HTML / JSON)",
+    )
+    p_dash.add_argument("--workspace", default=".", help="Primary repository root path")
+    p_dash.add_argument(
+        "--all-workspaces",
+        action="store_true",
+        help="Aggregate all local repositories registered in ~/.lemmings/workspaces.json",
+    )
+    p_dash.add_argument("--host", default="127.0.0.1", help="Bind host for HTTP server")
+    p_dash.add_argument("--port", type=int, default=8765, help="Bind port for HTTP server")
+    p_dash.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
+    p_dash.add_argument("--export-html", default=None, help="Export static self-contained HTML dashboard to file")
+    p_dash.add_argument("--json", action="store_true", help="Output aggregated JSON metrics and exit")
+    p_dash.set_defaults(func=cmd_dashboard)
 
     return parser
 

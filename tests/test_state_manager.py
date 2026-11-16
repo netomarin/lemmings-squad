@@ -146,6 +146,40 @@ class TestStateManager(unittest.TestCase):
         )
         self.assertNotEqual(bad.returncode, 0)
 
+    def test_init_run_without_spec_synthesizes_request_spec_and_supports_fast_track(self) -> None:
+        fast_run_id = "20261116-fast-bugfix"
+        res = run_cli(
+            "init-run",
+            "--workspace",
+            str(self.workspace),
+            "--run-id",
+            fast_run_id,
+            "--mode",
+            "fast_track",
+            "--prompt",
+            "Fix session timeout edge case when refresh token is expired.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["execution_mode"], "fast_track")
+        self.assertEqual(out["current_step"], "02_FAST_TRACK_PLANNING")
+        self.assertEqual(
+            out["spec_source"],
+            f".lemmings/runs/{fast_run_id}/00-request-spec.md",
+        )
+
+        fast_run_dir = self.workspace / ".lemmings" / "runs" / fast_run_id
+        synth_spec = fast_run_dir / "00-request-spec.md"
+        self.assertTrue(synth_spec.exists())
+        self.assertIn("Fix session timeout edge case", synth_spec.read_text(encoding="utf-8"))
+
+        status_data = json.loads((fast_run_dir / "00-run-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status_data["execution_mode"], "fast_track")
+        self.assertEqual(
+            status_data["artifacts"]["synthesized_spec"],
+            f".lemmings/runs/{fast_run_id}/00-request-spec.md",
+        )
+
     def test_validate_backlog_disjoint_vs_collision_and_markdown_sync(self) -> None:
         # 1. Disjoint files in Wave 1 -> isolation_mode == 'inherit'
         self._create_sample_backlog(collision_in_wave_1=False)

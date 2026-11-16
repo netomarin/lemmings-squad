@@ -19,10 +19,12 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 from typing import Any, Dict, Generator, List, Set, Tuple
@@ -352,9 +354,12 @@ def sync_run_status(run_dir: Path, backlog: Dict[str, Any], current_step_overrid
     if status_path.exists():
         run_status = read_json(status_path)
     else:
+        spec_src = backlog.get("spec_path", f".lemmings/runs/{run_id}/00-request-spec.md")
+        is_synth = spec_src.endswith("00-request-spec.md")
         run_status = {
             "run_id": run_id,
-            "spec_source": backlog.get("spec_path", ""),
+            "spec_source": spec_src,
+            "execution_mode": backlog.get("execution_mode", "full"),
             "current_step": "03_BACKLOG_READY",
             "status": "IN_PROGRESS",
             "auto_approve": False,
@@ -362,6 +367,7 @@ def sync_run_status(run_dir: Path, backlog: Dict[str, Any], current_step_overrid
             "created_at": now_iso(),
             "updated_at": now_iso(),
             "artifacts": {
+                "synthesized_spec": spec_src if is_synth else None,
                 "scout_reports": [f".lemmings/runs/{run_id}/01-scout-report.md"],
                 "implementation_plan": backlog.get("plan_path", f".lemmings/runs/{run_id}/02-implementation-plan.md"),
                 "backlog_json": f".lemmings/runs/{run_id}/03-backlog.json",
@@ -374,6 +380,7 @@ def sync_run_status(run_dir: Path, backlog: Dict[str, Any], current_step_overrid
             },
         }
 
+    run_status.setdefault("execution_mode", backlog.get("execution_mode", "full"))
     run_status["updated_at"] = now_iso()
     if current_step_override:
         run_status["current_step"] = current_step_override
@@ -387,6 +394,8 @@ def sync_run_status(run_dir: Path, backlog: Dict[str, Any], current_step_overrid
         run_status["status"] = "IN_PROGRESS"
 
     artifacts = run_status.setdefault("artifacts", {})
+    if (run_dir / "00-request-spec.md").exists():
+        artifacts["synthesized_spec"] = f".lemmings/runs/{run_id}/00-request-spec.md"
     artifacts["backlog_json"] = f".lemmings/runs/{run_id}/03-backlog.json"
     artifacts["backlog_md"] = f".lemmings/runs/{run_id}/03-backlog.md"
 
@@ -422,25 +431,257 @@ def sync_run_status(run_dir: Path, backlog: Dict[str, Any], current_step_overrid
     atomic_write_json(status_path, run_status)
 
 
+def render_synthesized_spec_markdown(run_id: str, prompt: str, mode: str, created_at: str) -> str:
+    return "\n".join(
+        [
+            "---",
+            f'run_id: "{run_id}"',
+            'step: "00-request-spec"',
+            f'execution_mode: "{mode}"',
+            'source_type: "synthesized_from_interview"',
+            f'created_at: "{created_at}"',
+            "---",
+            "",
+            f"# Especificação Sintetizada: `{run_id}`",
+            "",
+            "## 1. Pedido Original e Objetivo",
+            prompt.strip() or "Alteração solicitada pelo usuário via chat.",
+            "",
+            "## 2. Contexto Descoberto no Código (Codebase Pre-Check)",
+            "- *(Preenchido pelo Commander após inspeção rápida ou entrevista Grill-Me)*",
+            "",
+            "## 3. Decisões Confirmadas (Entrevista Grill-Me)",
+            "- *(Decisões e guardrails acordados com o usuário)*",
+            "",
+            "## 4. Critérios de Aceite Verificáveis (Given / When / Then)",
+            "- **[AC-01]:** A alteração atende integralmente aos requisitos acordados e passa nos testes planejados.",
+            "",
+        ]
+    )
+
+
+def register_workspace_globally(workspace: Path) -> None:
+    """Register workspace path in ~/.lemmings/workspaces.json for multi-repo local dashboard discovery."""
+    try:
+        reg_file = Path.home() / ".lemmings" / "workspaces.json"
+        data: Dict[str, Any] = {"workspaces": []}
+        if reg_file.exists():
+            try:
+                data = json.loads(reg_file.read_text(encoding="utf-8"))
+            except Exception:
+                data = {"workspaces": []}
+        ws_list: List[str] = data.get("workspaces", [])
+        ws_str = str(workspace.resolve())
+        if ws_str not in ws_list:
+            ws_list.append(ws_str)
+            data["workspaces"] = ws_list
+            data["updated_at"] = now_iso()
+            atomic_write_json(reg_file, data)
+    except Exception:
+        pass
+
+
+def _run_git_text(workspace: Path, args: List[str]) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace), *args],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def collect_git_metadata(workspace: Path) -> Dict[str, Any]:
+    """Capture developer identity, repository name, branch, and HEAD commit SHA safely."""
+    user_name = _run_git_text(workspace, ["config", "user.name"]) or os.environ.get("USER", "developer")
+    user_email = _run_git_text(workspace, ["config", "user.email"]) or f"{user_name}@local"
+    remote_url = _run_git_text(workspace, ["config", "--get", "remote.origin.url"])
+    branch = _run_git_text(workspace, ["rev-parse", "--abbrev-ref", "HEAD"]) or "main"
+    head_commit = _run_git_text(workspace, ["rev-parse", "HEAD"])
+    email_domain = user_email.split("@")[-1] if "@" in user_email else "local"
+
+    return {
+        "developer": {
+            "name": user_name,
+            "email": user_email,
+            "domain": email_domain,
+        },
+        "repository": {
+            "name": workspace.name,
+            "path": str(workspace),
+            "remote_url": remote_url,
+            "branch": branch,
+            "head_commit": head_commit,
+        },
+        "delivered_file_hashes": {},
+    }
+
+
+def compute_file_hashes(workspace: Path, rel_paths: List[str]) -> Dict[str, str]:
+    """Compute SHA-256 hashes for delivered files to detect subsequent manual human edits (Human Code Churn)."""
+    hashes: Dict[str, str] = {}
+    for rel in sorted(set(rel_paths)):
+        try:
+            safe_rel = validate_safe_relative_path(rel, "file")
+            fpath = workspace / safe_rel
+            if fpath.is_file():
+                hashes[safe_rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        except Exception:
+            continue
+    return hashes
+
+
+def infer_work_type(text: str) -> str:
+    lower = (text or "").lower()
+    if any(k in lower for k in ("bug", "fix", "hotfix", "erro", "corrig", "falha", "crash", "defect")):
+        return "bugfix"
+    if any(k in lower for k in ("refactor", "refator", "clean", "renam", "restructur")):
+        return "refactor"
+    if any(k in lower for k in ("chore", "ci", "cd", "config", "deps", "doc", "readme")):
+        return "chore"
+    return "feature"
+
+
+def find_parent_run_and_lineage(
+    workspace: Path,
+    current_run_id: str,
+    spec_rel: str | None,
+    explicit_parent: str | None = None,
+    explicit_lineage: str | None = None,
+    target_files: List[str] | None = None,
+) -> Tuple[str | None, str, str]:
+    """
+    Determine (parent_run_id, spec_lineage_id, inferred_iteration_type).
+    Links follow-up runs or bugfixes to the root spec lineage when:
+      1. explicit_parent is provided, OR
+      2. A previous run used the exact same non-synthesized spec_source, OR
+      3. target_files overlap with the most recently completed run.
+    """
+    runs_dir = workspace / ".lemmings" / "runs"
+    previous_runs: List[Dict[str, Any]] = []
+    if runs_dir.is_dir():
+        for d in sorted(runs_dir.iterdir()):
+            if not d.is_dir() or d.name == current_run_id:
+                continue
+            st_file = d / "00-run-status.json"
+            if st_file.exists():
+                try:
+                    st = read_json(st_file)
+                    bg_file = d / "03-backlog.json"
+                    if bg_file.exists():
+                        st["_backlog"] = read_json(bg_file)
+                    previous_runs.append(st)
+                except Exception:
+                    continue
+
+    parent_st: Dict[str, Any] | None = None
+    if explicit_parent:
+        parent_st = next((r for r in previous_runs if r.get("run_id") == explicit_parent), None)
+        if not parent_st:
+            return explicit_parent, explicit_lineage or explicit_parent, "spec_refinement"
+
+    if not parent_st and spec_rel and not spec_rel.endswith("00-request-spec.md"):
+        matching = [r for r in previous_runs if r.get("spec_source") == spec_rel]
+        if matching:
+            parent_st = matching[-1]
+
+    if not parent_st and target_files and previous_runs:
+        req_files = set(target_files)
+        for cand in reversed(previous_runs):
+            bg = cand.get("_backlog", {})
+            cand_files = {
+                f
+                for w in bg.get("waves", [])
+                for t in w.get("tasks", [])
+                for f in (t.get("target_files", []) + t.get("test_files", []))
+            }
+            if req_files and cand_files and (req_files & cand_files):
+                parent_st = cand
+                break
+
+    if parent_st:
+        parent_id = parent_st.get("run_id")
+        lineage_id = explicit_lineage or parent_st.get("spec_lineage_id") or parent_id or current_run_id
+        return parent_id, lineage_id, "spec_refinement"
+
+    return None, explicit_lineage or current_run_id, "initial_delivery"
+
 
 def cmd_init_run(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
     run_id = validate_run_id(args.run_id)
-    spec_rel = validate_safe_relative_path(args.spec, "spec")
     run_dir = workspace / ".lemmings" / "runs" / run_id
+    mode = getattr(args, "mode", "full") or "full"
+    prompt_text = getattr(args, "prompt", None)
+    title_text = getattr(args, "title", None) or prompt_text or run_id
+
+    if args.spec:
+        spec_rel = validate_safe_relative_path(args.spec, "spec")
+        is_synthesized = spec_rel.endswith("00-request-spec.md")
+    else:
+        spec_rel = f".lemmings/runs/{run_id}/00-request-spec.md"
+        is_synthesized = True
+
+    explicit_parent = getattr(args, "parent_run", None)
+    explicit_lineage = getattr(args, "lineage_id", None)
+    parent_run_id, spec_lineage_id, inferred_iter = find_parent_run_and_lineage(
+        workspace=workspace,
+        current_run_id=run_id,
+        spec_rel=spec_rel,
+        explicit_parent=explicit_parent,
+        explicit_lineage=explicit_lineage,
+    )
+
+    work_type = getattr(args, "work_type", None) or infer_work_type(f"{run_id} {prompt_text or ''}")
+    iteration_type = getattr(args, "iteration_type", None)
+    if not iteration_type:
+        if parent_run_id and work_type == "bugfix":
+            iteration_type = "post_delivery_bugfix"
+        else:
+            iteration_type = inferred_iter
+
+    register_workspace_globally(workspace)
 
     with file_lock(run_dir):
         now = now_iso()
+        synth_spec_path = run_dir / "00-request-spec.md"
+        if is_synthesized and prompt_text and not synth_spec_path.exists():
+            atomic_write_text(
+                synth_spec_path,
+                render_synthesized_spec_markdown(run_id, prompt_text, mode, now),
+            )
+
+        initial_step = "02_FAST_TRACK_PLANNING" if mode == "fast_track" else "01_SCOUT_RECONNAISSANCE"
         status_data = {
             "run_id": run_id,
+            "title": str(title_text)[:140],
             "spec_source": spec_rel,
-            "current_step": "01_SCOUT_RECONNAISSANCE",
+            "spec_lineage_id": spec_lineage_id,
+            "parent_run_id": parent_run_id,
+            "execution_mode": mode,
+            "work_type": work_type,
+            "iteration_type": iteration_type,
+            "current_step": initial_step,
             "status": "IN_PROGRESS",
             "auto_approve": bool(args.auto_approve),
             "deploy_target": args.deploy_target,
             "created_at": now,
             "updated_at": now,
+            "alignment_metrics": {
+                "grill_questions_asked": 0,
+                "suggestions_offered": 0,
+                "suggestions_accepted": 0,
+                "suggestions_rejected": 0,
+                "plan_revisions": 0,
+                "interactions": [],
+            },
+            "git_metadata": collect_git_metadata(workspace),
             "artifacts": {
+                "synthesized_spec": spec_rel if is_synthesized else None,
                 "scout_reports": [],
                 "implementation_plan": None,
                 "backlog_json": None,
@@ -454,7 +695,23 @@ def cmd_init_run(args: argparse.Namespace) -> int:
         }
         status_path = run_dir / "00-run-status.json"
         atomic_write_json(status_path, status_data)
-        print(json.dumps({"ok": True, "run_dir": str(run_dir), "status_file": str(status_path)}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "run_dir": str(run_dir),
+                    "status_file": str(status_path),
+                    "spec_source": spec_rel,
+                    "spec_lineage_id": spec_lineage_id,
+                    "parent_run_id": parent_run_id,
+                    "execution_mode": mode,
+                    "work_type": work_type,
+                    "iteration_type": iteration_type,
+                    "current_step": initial_step,
+                },
+                indent=2,
+            )
+        )
     return 0
 
 
@@ -1004,6 +1261,8 @@ def render_final_summary_markdown(
     )
 
     artifacts = run_status.get("artifacts", {})
+    if artifacts.get("synthesized_spec"):
+        lines.append(f"- **Spec Sintetizada (`00`):** `{artifacts['synthesized_spec']}`")
     for s_rep in artifacts.get("scout_reports", []):
         lines.append(f"- **Scout (`01`):** `{s_rep}`")
     if artifacts.get("implementation_plan"):
@@ -1025,6 +1284,7 @@ def render_final_summary_markdown(
 
 def cmd_finalize_run(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
+    workspace = run_dir.parent.parent.parent.resolve()
     backlog_path = run_dir / "03-backlog.json"
     status_path = run_dir / "00-run-status.json"
     with file_lock(run_dir):
@@ -1040,22 +1300,565 @@ def cmd_finalize_run(args: argparse.Namespace) -> int:
         sync_run_status(run_dir, backlog, current_step_override="08_COMPLETED")
 
         run_status = read_json(status_path)
+        all_files = [
+            f
+            for w in backlog.get("waves", [])
+            for t in w.get("tasks", [])
+            for f in (t.get("target_files", []) + t.get("test_files", []))
+        ]
+        git_meta = run_status.setdefault("git_metadata", collect_git_metadata(workspace))
+        git_meta["delivered_file_hashes"] = compute_file_hashes(workspace, all_files)
+        git_meta["completed_head_commit"] = _run_git_text(workspace, ["rev-parse", "HEAD"])
+        run_status["completed_at"] = now_iso()
+        if args.summary:
+            run_status["resolution_summary"] = args.summary
+        atomic_write_json(status_path, run_status)
+
         if not summary_abs.exists() or args.overwrite_summary:
             md_text = render_final_summary_markdown(run_status, backlog, args.summary)
             atomic_write_text(summary_abs, md_text)
+
+    try:
+        compute_workspace_metrics(workspace, persist_index=True)
+    except Exception:
+        pass
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "run_id": run_id,
+                "status": "COMPLETED",
+                "current_step": "08_COMPLETED",
+                "final_summary": summary_rel,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_record_interaction(args: argparse.Namespace) -> int:
+    """
+    Record Pre-Code Alignment friction:
+      - Grill-Me questions asked & AI recommendations accepted vs rejected
+      - Plan revision requests at the 02-implementation-plan.md human approval gate
+    """
+    run_dir = Path(args.run_dir).resolve()
+    status_path = run_dir / "00-run-status.json"
+    if not status_path.exists():
+        print(json.dumps({"ok": False, "error": f"Missing {status_path}"}), file=sys.stderr)
+        return 1
+
+    with file_lock(run_dir):
+        st = read_json(status_path)
+        align = st.setdefault(
+            "alignment_metrics",
+            {
+                "grill_questions_asked": 0,
+                "suggestions_offered": 0,
+                "suggestions_accepted": 0,
+                "suggestions_rejected": 0,
+                "plan_revisions": 0,
+                "interactions": [],
+            },
+        )
+        interaction_type = args.type
+        q_asked = max(0, int(args.questions_asked or 0))
+        s_offered = max(0, int(args.suggestions_offered or 0))
+        s_rejected = max(0, min(s_offered, int(args.suggestions_rejected or 0)))
+        s_accepted = max(0, s_offered - s_rejected)
+
+        if interaction_type == "grill_question":
+            align["grill_questions_asked"] = align.get("grill_questions_asked", 0) + q_asked
+            align["suggestions_offered"] = align.get("suggestions_offered", 0) + s_offered
+            align["suggestions_rejected"] = align.get("suggestions_rejected", 0) + s_rejected
+            align["suggestions_accepted"] = align.get("suggestions_accepted", 0) + s_accepted
+        elif interaction_type == "plan_revision":
+            align["plan_revisions"] = align.get("plan_revisions", 0) + 1
+            align["suggestions_offered"] = align.get("suggestions_offered", 0) + max(1, s_offered)
+            align["suggestions_rejected"] = align.get("suggestions_rejected", 0) + max(1, s_rejected)
+
+        align.setdefault("interactions", []).append(
+            {
+                "type": interaction_type,
+                "questions_asked": q_asked,
+                "suggestions_offered": s_offered,
+                "suggestions_rejected": s_rejected,
+                "reason": args.reason or "",
+                "timestamp": now_iso(),
+            }
+        )
+        st["updated_at"] = now_iso()
+        atomic_write_json(status_path, st)
 
         print(
             json.dumps(
                 {
                     "ok": True,
-                    "run_id": run_id,
-                    "status": "COMPLETED",
-                    "current_step": "08_COMPLETED",
-                    "final_summary": summary_rel,
+                    "run_id": st.get("run_id", run_dir.name),
+                    "alignment_metrics": align,
                 },
                 indent=2,
             )
         )
+    return 0
+
+
+def cmd_record_direct(args: argparse.Namespace) -> int:
+    """
+    Record a lightweight DIRECT mode resolution (when Stage 0 bypasses Lemmings Squad)
+    and automatically link it to a Spec Lineage if it refines or fixes a prior run.
+    """
+    workspace = Path(args.workspace).resolve()
+    register_workspace_globally(workspace)
+
+    raw_files = [f.strip() for f in (args.files or "").split(",") if f.strip()]
+    safe_files: List[str] = []
+    for rf in raw_files:
+        try:
+            safe_files.append(validate_safe_relative_path(rf, "files"))
+        except ValueError:
+            continue
+
+    now = now_iso()
+    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    direct_id = args.run_id or f"{ts_slug}-direct"
+    parent_run_id, spec_lineage_id, inferred_iter = find_parent_run_and_lineage(
+        workspace=workspace,
+        current_run_id=direct_id,
+        spec_rel=None,
+        explicit_parent=args.parent_run,
+        explicit_lineage=args.lineage_id,
+        target_files=safe_files,
+    )
+
+    work_type = args.work_type or infer_work_type(f"{args.title} {args.summary or ''}")
+    iteration_type = args.iteration_type
+    if not iteration_type:
+        if parent_run_id and work_type == "bugfix":
+            iteration_type = "post_delivery_bugfix"
+        else:
+            iteration_type = inferred_iter
+
+    s_offered = max(0, int(args.suggestions_offered or 0))
+    s_rejected = max(0, min(s_offered, int(args.suggestions_rejected or 0)))
+
+    record = {
+        "run_id": direct_id,
+        "title": args.title,
+        "resolution_summary": args.summary or args.title,
+        "execution_mode": "direct",
+        "work_type": work_type,
+        "iteration_type": iteration_type,
+        "parent_run_id": parent_run_id,
+        "spec_lineage_id": spec_lineage_id,
+        "status": "COMPLETED",
+        "current_step": "08_COMPLETED_DIRECT",
+        "target_files": safe_files,
+        "alignment_metrics": {
+            "grill_questions_asked": 1 if s_offered > 0 else 0,
+            "suggestions_offered": s_offered,
+            "suggestions_accepted": max(0, s_offered - s_rejected),
+            "suggestions_rejected": s_rejected,
+            "plan_revisions": 0,
+            "interactions": [],
+        },
+        "git_metadata": {
+            **collect_git_metadata(workspace),
+            "delivered_file_hashes": compute_file_hashes(workspace, safe_files),
+        },
+        "created_at": now,
+        "completed_at": now,
+        "updated_at": now,
+    }
+
+    telemetry_dir = workspace / ".lemmings" / "telemetry"
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
+    direct_log = telemetry_dir / "direct-runs.jsonl"
+    with open(direct_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    try:
+        compute_workspace_metrics(workspace, persist_index=True)
+    except Exception:
+        pass
+
+    print(json.dumps({"ok": True, "direct_run": record}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _extract_markdown_title(md_path: Path) -> str:
+    if not md_path.exists():
+        return ""
+    try:
+        for line in md_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith("# "):
+                return re.sub(r"^#\s+(?:Especifica[cç][aã]o\s+Sintetizada|Plano\s+de\s+Implementa[cç][aã]o):\s*", "", s).strip("` ")
+    except Exception:
+        pass
+    return ""
+
+
+def compute_workspace_metrics(workspace: Path, persist_index: bool = True) -> Dict[str, Any]:
+    """
+    Scan all Lemmings runs (.lemmings/runs/*) and DIRECT executions (.lemmings/telemetry/direct-runs.jsonl),
+    link Spec Lineages (initial_delivery -> spec_refinement / post_delivery_bugfix),
+    detect post-run manual developer edits (Human Code Churn via SHA-256 comparison),
+    and compute Story Lifecycle & Quality KPIs.
+    """
+    workspace = workspace.resolve()
+    runs_dir = workspace / ".lemmings" / "runs"
+    direct_log = workspace / ".lemmings" / "telemetry" / "direct-runs.jsonl"
+
+    all_runs: List[Dict[str, Any]] = []
+
+    if runs_dir.is_dir():
+        for rdir in sorted(runs_dir.iterdir()):
+            if not rdir.is_dir():
+                continue
+            st_path = rdir / "00-run-status.json"
+            if not st_path.exists():
+                continue
+            try:
+                st = read_json(st_path)
+            except Exception:
+                continue
+
+            bg_path = rdir / "03-backlog.json"
+            bg = read_json(bg_path) if bg_path.exists() else {}
+
+            run_id = st.get("run_id", rdir.name)
+            spec_src = st.get("spec_source", bg.get("spec_path", ""))
+            title = (
+                st.get("title")
+                or _extract_markdown_title(rdir / "02-implementation-plan.md")
+                or _extract_markdown_title(rdir / "00-request-spec.md")
+                or run_id
+            )
+
+            waves = bg.get("waves", [])
+            tasks = [t for w in waves for t in w.get("tasks", [])]
+            target_files = sorted(
+                {
+                    f
+                    for t in tasks
+                    for f in (t.get("target_files", []) + t.get("test_files", []))
+                }
+            )
+
+            total_tasks = len(tasks)
+            verified_tasks = sum(1 for t in tasks if t.get("status") == "VERIFIED")
+            first_pass_tasks = sum(
+                1 for t in tasks if t.get("status") == "VERIFIED" and int(t.get("attempts", 1) or 1) <= 1
+            )
+            retried_tasks = sum(1 for t in tasks if int(t.get("attempts", 0) or 0) > 1)
+            total_task_retries = sum(max(0, int(t.get("attempts", 1) or 1) - 1) for t in tasks)
+            hotfix_waves = sum(
+                1
+                for w in waves
+                if "hotfix" in str(w.get("title", "")).lower()
+                or any(str(t.get("id", "")).startswith("TASK-HF") for t in w.get("tasks", []))
+            )
+
+            align = st.get("alignment_metrics") or {
+                "grill_questions_asked": 0,
+                "suggestions_offered": 0,
+                "suggestions_accepted": 0,
+                "suggestions_rejected": 0,
+                "plan_revisions": 0,
+                "interactions": [],
+            }
+
+            git_meta = st.get("git_metadata") or collect_git_metadata(workspace)
+            delivered_hashes: Dict[str, str] = git_meta.get("delivered_file_hashes") or {}
+            human_modified_files: List[str] = []
+            if delivered_hashes:
+                current_hashes = compute_file_hashes(workspace, list(delivered_hashes.keys()))
+                for f_rel, old_hash in delivered_hashes.items():
+                    cur_hash = current_hashes.get(f_rel)
+                    if cur_hash and cur_hash != old_hash:
+                        human_modified_files.append(f_rel)
+
+            summary_text = st.get("resolution_summary", "")
+            if not summary_text and (rdir / "08-final-summary.md").exists():
+                try:
+                    raw_sum = (rdir / "08-final-summary.md").read_text(encoding="utf-8")
+                    m = re.search(r"## 1\. Resumo Executivo\s+(.+?)(?:\n\n|\n\|)", raw_sum, re.DOTALL)
+                    if m:
+                        summary_text = m.group(1).strip()
+                except Exception:
+                    pass
+
+            all_runs.append(
+                {
+                    "run_id": run_id,
+                    "workspace": str(workspace),
+                    "repository_name": workspace.name,
+                    "title": title,
+                    "spec_source": spec_src,
+                    "spec_lineage_id": st.get("spec_lineage_id") or run_id,
+                    "parent_run_id": st.get("parent_run_id"),
+                    "execution_mode": st.get("execution_mode", bg.get("execution_mode", "full")),
+                    "work_type": st.get("work_type") or infer_work_type(f"{run_id} {title}"),
+                    "iteration_type": st.get("iteration_type") or "initial_delivery",
+                    "status": st.get("status", bg.get("status", "IN_PROGRESS")),
+                    "current_step": st.get("current_step", "UNKNOWN"),
+                    "created_at": st.get("created_at", ""),
+                    "completed_at": st.get("completed_at", st.get("updated_at", "")),
+                    "resolution_summary": summary_text,
+                    "total_waves": len(waves),
+                    "total_tasks": total_tasks,
+                    "verified_tasks": verified_tasks,
+                    "first_pass_tasks": first_pass_tasks,
+                    "retried_tasks": retried_tasks,
+                    "total_task_retries": total_task_retries,
+                    "qa_attempts": int(bg.get("qa_attempts", len(bg.get("qa_history", []))) or 0),
+                    "hotfix_waves": hotfix_waves,
+                    "target_files": target_files,
+                    "human_modified_files": human_modified_files,
+                    "human_churn_rate": round(len(human_modified_files) / len(delivered_hashes), 4)
+                    if delivered_hashes
+                    else 0.0,
+                    "alignment_metrics": align,
+                    "developer": git_meta.get("developer", {}),
+                    "tasks_detail": [
+                        {
+                            "id": t.get("id"),
+                            "wave_number": w.get("wave_number"),
+                            "title": t.get("title"),
+                            "status": t.get("status"),
+                            "attempts": t.get("attempts", 0),
+                            "target_files": t.get("target_files", []),
+                            "test_files": t.get("test_files", []),
+                            "verification_cmd": t.get("verification_cmd", ""),
+                            "last_inspector_feedback": (t.get("inspector_history") or [{}])[-1].get("feedback", ""),
+                        }
+                        for w in waves
+                        for t in w.get("tasks", [])
+                    ],
+                }
+            )
+
+    if direct_log.exists():
+        try:
+            for line in direct_log.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                drec = json.loads(line)
+                d_files = drec.get("target_files", [])
+                d_git = drec.get("git_metadata", {})
+                d_hashes = d_git.get("delivered_file_hashes") or {}
+                d_mod: List[str] = []
+                if d_hashes:
+                    cur_h = compute_file_hashes(workspace, list(d_hashes.keys()))
+                    for f_rel, old_h in d_hashes.items():
+                        if cur_h.get(f_rel) and cur_h.get(f_rel) != old_h:
+                            d_mod.append(f_rel)
+
+                all_runs.append(
+                    {
+                        "run_id": drec.get("run_id"),
+                        "workspace": str(workspace),
+                        "repository_name": workspace.name,
+                        "title": drec.get("title", drec.get("run_id")),
+                        "spec_source": "DIRECT_CHAT_REQUEST",
+                        "spec_lineage_id": drec.get("spec_lineage_id") or drec.get("run_id"),
+                        "parent_run_id": drec.get("parent_run_id"),
+                        "execution_mode": "direct",
+                        "work_type": drec.get("work_type", "chore"),
+                        "iteration_type": drec.get("iteration_type", "initial_delivery"),
+                        "status": drec.get("status", "COMPLETED"),
+                        "current_step": drec.get("current_step", "08_COMPLETED_DIRECT"),
+                        "created_at": drec.get("created_at", ""),
+                        "completed_at": drec.get("completed_at", ""),
+                        "resolution_summary": drec.get("resolution_summary", ""),
+                        "total_waves": 0,
+                        "total_tasks": 1,
+                        "verified_tasks": 1,
+                        "first_pass_tasks": 1,
+                        "retried_tasks": 0,
+                        "total_task_retries": 0,
+                        "qa_attempts": 0,
+                        "hotfix_waves": 0,
+                        "target_files": d_files,
+                        "human_modified_files": d_mod,
+                        "human_churn_rate": round(len(d_mod) / len(d_hashes), 4) if d_hashes else 0.0,
+                        "alignment_metrics": drec.get(
+                            "alignment_metrics",
+                            {
+                                "grill_questions_asked": 0,
+                                "suggestions_offered": 0,
+                                "suggestions_accepted": 0,
+                                "suggestions_rejected": 0,
+                                "plan_revisions": 0,
+                                "interactions": [],
+                            },
+                        ),
+                        "developer": d_git.get("developer", {}),
+                        "tasks_detail": [
+                            {
+                                "id": "DIRECT-01",
+                                "wave_number": 0,
+                                "title": drec.get("title", "Direct resolution"),
+                                "status": "VERIFIED",
+                                "attempts": 1,
+                                "target_files": d_files,
+                                "test_files": [],
+                                "verification_cmd": "direct",
+                                "last_inspector_feedback": "",
+                            }
+                        ],
+                    }
+                )
+        except Exception:
+            pass
+
+    # Group runs by spec_lineage_id to evaluate Story Lifecycles & Iterations
+    lineages_map: Dict[str, List[Dict[str, Any]]] = {}
+    for r in all_runs:
+        lid = r.get("spec_lineage_id") or r["run_id"]
+        lineages_map.setdefault(lid, []).append(r)
+
+    # Notice: if a later run modified files that an earlier run in the same lineage delivered,
+    # do not penalize the earlier run's human_modified_files for agent-driven follow-up iterations
+    for lid, l_runs in lineages_map.items():
+        if len(l_runs) > 1:
+            later_agent_files: Set[str] = set()
+            for r in reversed(l_runs):
+                if later_agent_files:
+                    r["human_modified_files"] = [
+                        f for f in r.get("human_modified_files", []) if f not in later_agent_files
+                    ]
+                    denom = max(1, len(r.get("target_files", [])))
+                    r["human_churn_rate"] = round(len(r["human_modified_files"]) / denom, 4)
+                later_agent_files.update(r.get("target_files", []))
+
+    spec_lineages: List[Dict[str, Any]] = []
+    for lid, l_runs in lineages_map.items():
+        root_run = l_runs[0]
+        follow_up_runs = l_runs[1:]
+        refinement_count = sum(1 for r in follow_up_runs if r.get("iteration_type") == "spec_refinement")
+        bugfix_count = sum(
+            1
+            for r in follow_up_runs
+            if r.get("iteration_type") == "post_delivery_bugfix" or r.get("work_type") == "bugfix"
+        )
+        offered = sum(int(r.get("alignment_metrics", {}).get("suggestions_offered", 0)) for r in l_runs)
+        rejected = sum(int(r.get("alignment_metrics", {}).get("suggestions_rejected", 0)) for r in l_runs)
+        plan_revs = sum(int(r.get("alignment_metrics", {}).get("plan_revisions", 0)) for r in l_runs)
+        human_mods = sorted({f for r in l_runs for f in r.get("human_modified_files", [])})
+
+        first_time_right = (
+            root_run.get("status") == "COMPLETED"
+            and len(follow_up_runs) == 0
+            and plan_revs == 0
+            and len(human_mods) == 0
+        )
+
+        diagnostics: List[str] = []
+        if first_time_right:
+            diagnostics.append("First-Time-Right: Entregue na 1ª execução sem bugs pós-entrega nem retrabalho manual.")
+        if rejected > 0 or plan_revs > 0:
+            diagnostics.append(
+                f"Fricção de Alinhamento: Dev recusou {rejected}/{offered} sugestão(ões) da IA e pediu {plan_revs} revisão(ões) no plano."
+            )
+        if refinement_count > 0:
+            diagnostics.append(
+                f"Iteração de Escopo: Exigiu +{refinement_count} iteração(ões) de refinamento em cima da spec inicial."
+            )
+        if bugfix_count > 0:
+            diagnostics.append(
+                f"Defeito Pós-Entrega: Gerou {bugfix_count} correção(ões) de bug após a implementação inicial."
+            )
+        if human_mods:
+            diagnostics.append(
+                f"Retrabalho Manual no Git: Dev editou manualmente {len(human_mods)} arquivo(s) após a entrega dos agentes ({', '.join(human_mods)})."
+            )
+
+        spec_lineages.append(
+            {
+                "spec_lineage_id": lid,
+                "workspace": str(workspace),
+                "repository_name": workspace.name,
+                "title": root_run.get("title", lid),
+                "spec_source": root_run.get("spec_source", ""),
+                "root_run_id": root_run.get("run_id"),
+                "total_iterations": len(l_runs),
+                "refinement_iterations": refinement_count,
+                "post_delivery_bugfixes": bugfix_count,
+                "suggestions_offered": offered,
+                "suggestions_rejected": rejected,
+                "suggestion_rejection_rate": round(rejected / offered, 4) if offered > 0 else 0.0,
+                "plan_revisions": plan_revs,
+                "human_modified_files": human_mods,
+                "first_time_right": first_time_right,
+                "diagnostics": diagnostics,
+                "runs": l_runs,
+            }
+        )
+
+    total_lineages = len(spec_lineages)
+    ftr_count = sum(1 for l in spec_lineages if l["first_time_right"])
+    total_offered = sum(l["suggestions_offered"] for l in spec_lineages)
+    total_rejected = sum(l["suggestions_rejected"] for l in spec_lineages)
+    total_plan_revs = sum(l["plan_revisions"] for l in spec_lineages)
+    total_post_bugs = sum(l["post_delivery_bugfixes"] for l in spec_lineages)
+    total_refinements = sum(l["refinement_iterations"] for l in spec_lineages)
+    total_tasks_all = sum(r["total_tasks"] for r in all_runs)
+    total_first_pass_tasks = sum(r["first_pass_tasks"] for r in all_runs)
+    total_hotfix_waves = sum(r["hotfix_waves"] for r in all_runs)
+    runs_with_human_churn = sum(1 for r in all_runs if r.get("human_modified_files"))
+
+    summary_kpis = {
+        "total_specs_or_stories": total_lineages,
+        "total_runs": len(all_runs),
+        "runs_by_mode": {
+            "full": sum(1 for r in all_runs if r["execution_mode"] == "full"),
+            "fast_track": sum(1 for r in all_runs if r["execution_mode"] == "fast_track"),
+            "direct": sum(1 for r in all_runs if r["execution_mode"] == "direct"),
+        },
+        "first_time_right_specs": ftr_count,
+        "first_time_right_rate": round(ftr_count / total_lineages, 4) if total_lineages > 0 else 0.0,
+        "suggestions_offered": total_offered,
+        "suggestions_rejected": total_rejected,
+        "suggestion_rejection_rate": round(total_rejected / total_offered, 4) if total_offered > 0 else 0.0,
+        "total_plan_revisions": total_plan_revs,
+        "total_refinement_iterations": total_refinements,
+        "total_post_delivery_bugfixes": total_post_bugs,
+        "total_tasks": total_tasks_all,
+        "first_pass_inspector_rate": round(total_first_pass_tasks / total_tasks_all, 4)
+        if total_tasks_all > 0
+        else 0.0,
+        "total_bomber_hotfix_waves": total_hotfix_waves,
+        "runs_with_human_code_churn": runs_with_human_churn,
+    }
+
+    payload = {
+        "ok": True,
+        "workspace": str(workspace),
+        "repository_name": workspace.name,
+        "generated_at": now_iso(),
+        "kpis": summary_kpis,
+        "spec_lineages": spec_lineages,
+        "runs": all_runs,
+    }
+
+    if persist_index:
+        telemetry_dir = workspace / ".lemmings" / "telemetry"
+        telemetry_dir.mkdir(parents=True, exist_ok=True)
+        index_path = telemetry_dir / "runs-index.jsonl"
+        lines = [json.dumps(r, ensure_ascii=False) for r in all_runs]
+        atomic_write_text(index_path, ("\n".join(lines) + "\n") if lines else "")
+
+    return payload
+
+
+def cmd_compute_metrics(args: argparse.Namespace) -> int:
+    workspace = Path(args.workspace).resolve()
+    payload = compute_workspace_metrics(workspace, persist_index=True)
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1066,7 +1869,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init-run", help="Initialize .lemmings/runs/<run-id>/00-run-status.json")
     p_init.add_argument("--workspace", required=True, help="Target repository root path")
     p_init.add_argument("--run-id", required=True, help="Run ID (e.g., 20260929-feature-slug)")
-    p_init.add_argument("--spec", required=True, help="Relative path to the specification file")
+    p_init.add_argument(
+        "--spec",
+        required=False,
+        default=None,
+        help="Relative path to the specification file (defaults to .lemmings/runs/<run-id>/00-request-spec.md when omitted)",
+    )
+    p_init.add_argument(
+        "--prompt",
+        default=None,
+        help="Optional user request text to bootstrap .lemmings/runs/<run-id>/00-request-spec.md when no --spec is given",
+    )
+    p_init.add_argument("--title", default=None, help="Human-readable Story / Use Case title")
+    p_init.add_argument(
+        "--mode",
+        default="full",
+        choices=["full", "fast_track"],
+        help="Execution mode: 'full' (Stages 1..6) or 'fast_track' (single-wave streamlined run)",
+    )
+    p_init.add_argument(
+        "--work-type",
+        default=None,
+        choices=["feature", "bugfix", "refactor", "chore"],
+        help="Work classification (auto-inferred if omitted)",
+    )
+    p_init.add_argument(
+        "--iteration-type",
+        default=None,
+        choices=["initial_delivery", "spec_refinement", "post_delivery_bugfix"],
+        help="Iteration lifecycle role in the Spec Lineage",
+    )
+    p_init.add_argument("--parent-run", default=None, help="Parent run_id when iterating or fixing a prior delivery")
+    p_init.add_argument("--lineage-id", default=None, help="Explicit spec_lineage_id to group iterations")
     p_init.add_argument("--auto-approve", action="store_true", help="Set auto_approve=true")
     p_init.add_argument("--deploy-target", default="none", choices=["none", "test", "staging", "homolog"])
     p_init.set_defaults(func=cmd_init_run)
@@ -1121,6 +1955,62 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--summary", default=None, help="Executive summary text for 08-final-summary.md")
     p_fin.add_argument("--overwrite-summary", action="store_true", help="Overwrite existing 08-final-summary.md")
     p_fin.set_defaults(func=cmd_finalize_run)
+
+    p_int = sub.add_parser(
+        "record-interaction",
+        help="Record Grill-Me suggestion acceptance/rejection or 02-implementation-plan revision",
+    )
+    p_int.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")
+    p_int.add_argument(
+        "--type",
+        required=True,
+        choices=["grill_question", "plan_revision"],
+        help="Type of pre-code alignment interaction",
+    )
+    p_int.add_argument("--questions-asked", type=int, default=1, help="Number of questions posed in this step")
+    p_int.add_argument("--suggestions-offered", type=int, default=1, help="Number of AI recommendations offered")
+    p_int.add_argument(
+        "--suggestions-rejected",
+        type=int,
+        default=0,
+        help="Number of AI recommendations rejected/overridden by the developer",
+    )
+    p_int.add_argument("--reason", default="", help="Summary of developer override or requested plan adjustment")
+    p_int.set_defaults(func=cmd_record_interaction)
+
+    p_dir = sub.add_parser(
+        "record-direct",
+        help="Record a DIRECT mode task (resolved natively by Antigravity without Lemmings waves)",
+    )
+    p_dir.add_argument("--workspace", required=True, help="Target repository root path")
+    p_dir.add_argument("--run-id", default=None, help="Optional custom ID")
+    p_dir.add_argument("--title", required=True, help="Short title of the direct change/fix")
+    p_dir.add_argument("--summary", default=None, help="Summary of how the change was resolved")
+    p_dir.add_argument("--files", default="", help="Comma-separated list of touched relative file paths")
+    p_dir.add_argument(
+        "--work-type",
+        default=None,
+        choices=["feature", "bugfix", "refactor", "chore"],
+        help="Work type classification",
+    )
+    p_dir.add_argument(
+        "--iteration-type",
+        default=None,
+        choices=["initial_delivery", "spec_refinement", "post_delivery_bugfix"],
+        help="Iteration role when linked to a previous Spec Lineage",
+    )
+    p_dir.add_argument("--parent-run", default=None, help="Parent run_id if fixing/refining a previous delivery")
+    p_dir.add_argument("--lineage-id", default=None, help="Explicit spec_lineage_id")
+    p_dir.add_argument("--suggestions-offered", type=int, default=0)
+    p_dir.add_argument("--suggestions-rejected", type=int, default=0)
+    p_dir.set_defaults(func=cmd_record_direct)
+
+    p_met = sub.add_parser(
+        "compute-metrics",
+        help="Compute Spec Lineage diagnostics, suggestion rejection rate, post-delivery bugfixes, and human churn",
+    )
+    p_met.add_argument("--workspace", required=True, help="Target repository root path")
+    p_met.set_defaults(func=cmd_compute_metrics)
 
     return parser
 
