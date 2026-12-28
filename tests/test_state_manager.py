@@ -7,7 +7,6 @@ import unittest
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parent.parent
-    / "plugin"
     / "skills"
     / "lemmings-orchestrate"
     / "scripts"
@@ -454,7 +453,14 @@ class TestStateManager(unittest.TestCase):
         self.assertIn("Implemented TASK-01 cleanly", summary_md)
 
         # ARCH-01 regression: every key written by state_manager to 03-backlog.json must be allowed by backlog.schema.json
-        schema_path = Path(__file__).resolve().parent.parent / "schemas" / "backlog.schema.json"
+        schema_path = (
+            Path(__file__).resolve().parent.parent
+            / "skills"
+            / "lemmings-orchestrate"
+            / "resources"
+            / "schemas"
+            / "backlog.schema.json"
+        )
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         final_bg = json.loads((self.run_dir / "03-backlog.json").read_text(encoding="utf-8"))
         allowed_root_keys = set(schema["properties"].keys())

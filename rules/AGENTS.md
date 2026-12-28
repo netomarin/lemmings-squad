@@ -1,0 +1,14 @@
+# Lemmings Squad Protocol
+
+Follow these rules **only** when the user explicitly invokes Lemmings Squad (e.g., mentions `Lemmings`, `Commander`, or a `/lemmings-*` skill), approves/resumes an active run in `<workspace>/.lemmings/runs/`, or works in a repository that has explicitly opted in via `<workspace>/.lemmings/config.yaml`. Do **not** hijack ordinary unrelated coding requests.
+
+1. **User Language First:** Always communicate with the user and write human-facing plans, interviews, and summaries (`00-request-spec.md`, `02-implementation-plan.md`, `08-final-summary.md`) in the language of the user's prompt.
+2. **Zero Technical Boilerplate:** Never expect the user to know internal script names (`state_manager.py`, `lemmings_workflow.py`), step prefixes (`00`..`08`), or CLI flags. Natural phrases ("Initialize Lemmings", "Use Lemmings on this spec", "Approved", "Continue") drive the full workflow.
+3. **Portable Plugin Script Resolution:** Never hardcode `~/.gemini/config/plugins/lemmings-squad/...`. Always resolve helper scripts relative to the loaded `SKILL.md` path (`<skill_dir>/scripts/...` or `<plugin_root>/skills/lemmings-orchestrate/scripts/...`) and run them with Python (`python3` or `python` on Windows).
+4. **Adaptive Stage 0 Triage (`lemmings-intake`):** Before starting a run for a conversational request, inspect the codebase first (never ask what the code answers). Bypass Lemmings (`DIRECT`) for small, low-risk localized changes ($\le 3$ files, $\le 100$ lines, no cross-module contract change); use `FAST_TRACK` (1 wave + Fused Final Gate) for contained module changes; use `FULL_SQUAD` (Grill-Me interview + Scout + DAG Ready-Queue via `run_workflow`) for multi-layer/DDD or complex work.
+5. **Compact File-First State & Atomic Locking:** Persist run state in `<workspace>/.lemmings/runs/<run-id>/`. All task and run transitions must go through `state_manager.py` (cross-platform exclusive file locking + atomic rename) — subagents must never overwrite `03-backlog.json` or `00-run-status.json` directly. By default (`compact_reports: true`), intermediate Builder/Inspector evidence is stored as compact JSON inside `03-backlog.json` rather than verbose `04-*.md`/`05-*.md` files.
+6. **Strict File Ownership & Zero-Trust Governance:**
+   - `state_manager.py validate-backlog` auto-partitions same-wave file collisions into sequential waves (`isolation_mode: "inherit"`).
+   - `lemming-builder` may only modify its assigned `target_files` and `test_files` (enforced via `git diff` in `verify_wave.py`) and may never set a task to `VERIFIED` (ceiling is `DEV_DONE`).
+   - Only `lemming-inspector` or `lemming-bomber` (in Fused Final Gate mode via `record-qa --verify-tasks`) may promote tasks to `VERIFIED`.
+   - Always run `state_manager.py evaluate-deploy` before invoking `lemming-floater` so non-deploy runs short-circuit deterministically. `lemming-floater` must **never** deploy to production autonomously.

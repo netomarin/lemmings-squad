@@ -9,11 +9,11 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "plugin" / "skills" / "lemmings-orchestrate" / "scripts"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "lemmings-orchestrate" / "scripts"
 BRIDGE_SCRIPT = SCRIPTS_DIR / "_cerberus_bridge.py"
 BOMBER_SCRIPT = SCRIPTS_DIR / "run_bomber_checks.py"
 STATE_SCRIPT = SCRIPTS_DIR / "state_manager.py"
-SCHEMA_PATH = REPO_ROOT / "schemas" / "backlog.schema.json"
+SCHEMA_PATH = REPO_ROOT / "skills" / "lemmings-orchestrate" / "resources" / "schemas" / "backlog.schema.json"
 
 
 def _load_bridge():

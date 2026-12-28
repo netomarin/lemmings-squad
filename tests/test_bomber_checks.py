@@ -7,7 +7,6 @@ import unittest
 
 SCRIPTS_DIR = (
     Path(__file__).resolve().parent.parent
-    / "plugin"
     / "skills"
     / "lemmings-orchestrate"
     / "scripts"

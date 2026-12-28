@@ -1,8 +1,0 @@
-{
-  "name": "lemmings-squad",
-  "description": "Autonomous multi-agent software development lifecycle squad with Stage 0 Adaptive Triage, Grill-Me Interview, parallel wave execution, zero-trust validation, global QA/security, deployment, and Developer Spec Lifecycle Dashboard.",
-  "version": "0.2.0",
-  "author": {
-    "name": "Neto Marin"
-  }
-}

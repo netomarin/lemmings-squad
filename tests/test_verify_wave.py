@@ -7,7 +7,6 @@ import unittest
 
 VERIFY_SCRIPT = (
     Path(__file__).resolve().parent.parent
-    / "plugin"
     / "skills"
     / "lemmings-orchestrate"
     / "scripts"

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="hair" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="tunic" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <!-- Square 128x128 icon with ~10% transparent outer margin for Marketplace card frames -->
+  <rect x="13" y="13" width="102" height="102" rx="22" fill="url(#bg)" stroke="#475569" stroke-width="3.5"/>
+  <!-- Green Lemming Hair -->
+  <path d="M39 46 C39 30, 56 26, 67 30 C78 26, 91 33, 89 46 Z" fill="url(#hair)"/>
+  <!-- Head / Face -->
+  <rect x="46" y="44" width="36" height="27" rx="9" fill="#fde68a"/>
+  <!-- Eyes -->
+  <circle cx="57" cy="55" r="3.6" fill="#0f172a"/>
+  <circle cx="71" cy="55" r="3.6" fill="#0f172a"/>
+  <!-- Commander Visor Accent -->
+  <path d="M44 46 H84" stroke="#f59e0b" stroke-width="3.8" stroke-linecap="round"/>
+  <!-- Blue Tunic Body -->
+  <path d="M42 71 L86 71 L91 101 L37 101 Z" fill="url(#tunic)"/>
+  <!-- Blueprint Scroll Icon -->
+  <rect x="53" y="79" width="22" height="15" rx="3" fill="#f8fafc" stroke="#94a3b8" stroke-width="2"/>
+  <line x1="57" y1="84" x2="71" y2="84" stroke="#3b82f6" stroke-width="2"/>
+  <line x1="57" y1="89" x2="67" y2="89" stroke="#22c55e" stroke-width="2"/>
+</svg>
