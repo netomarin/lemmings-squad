@@ -50,9 +50,9 @@ Cada agente opera sob o princípio de **Privilégio Mínimo de Ferramentas e Esc
 
 Você **não precisa ter uma especificação escrita previamente** para usar o Lemmings Squad. O ciclo começa no **Stage 0 (`lemmings-intake`)**, que inspeciona o código primeiro (*Codebase First, Questions Second*), classifica a complexidade da alteração e decide entre 3 modos de atendimento:
 
-1. **Modo `DIRECT` (Fluxo Nativo do Antigravity — Sem Lemmings):** Se a alteração for simples e localizada (1–2 arquivos, baixo risco, sem necessidade de ondas paralelas), o agente identifica o mínimo necessário (arquivo + teste rápido) e deixa o Antigravity resolver diretamente no seu fluxo normal, sem burocracia.
-2. **Modo `FAST_TRACK` (Lemmings Enxuto — 1 Onda):** Para *bugfixes* ou pequenas features contidas em um único módulo (2–4 arquivos) que merecem auditoria *Zero-Trust* (`lemming-builder` + `lemming-inspector`), pulando o despacho de um `lemming-scout` separado.
-3. **Modo `FULL_SQUAD` (Lemmings Completo — Multi-Onda):** Para features novas, refatorações estruturais ou múltiplos *Bounded Contexts*, conduzindo uma entrevista estilo **`Grill-Me`** (com opções `(Recommended)`), sintetizando `.lemmings/runs/<run-id>/00-request-spec.md` e executando os Stages 1 a 6 completos:
+1. **Modo `DIRECT` (Fluxo Nativo do Antigravity — Sem Lemmings):** Se a alteração for localizada e de baixo risco ($\le 3$ arquivos, $\le 100$ linhas, sem mudança de contrato entre módulos), o agente executa diretamente no fluxo normal do Antigravity sem overhead de subagentes e registra o evento leve (`record-direct`) para o dashboard.
+2. **Modo `FAST_TRACK` (Lemmings Enxuto — 1 Onda + *Fused Final Gate*):** Para *bugfixes* ou pequenas features contidas em um módulo (2–5 arquivos), pula o `lemming-scout` e funde `Inspector` + `Bomber` em um único **Fused Final Gate** (evitando reexecutar os mesmos testes 3 vezes).
+3. **Modo `FULL_SQUAD` (Lemmings Completo — *DAG Ready-Queue* + `run_workflow`):** Para features multi-camada (DDD), refatorações estruturais ou fluxos críticos de segurança, conduz a entrevista **`Grill-Me`**, despacha `lemming-scout` (`flash`) e executa o DAG via **`lemmings_workflow.py`** com *Model Tiering* e *short-circuit* determinístico de deploy.
 
 ```mermaid
 flowchart TD
@@ -94,11 +94,13 @@ Uma das regras mais importantes do protocolo ([`lemmings-protocol.md`](plugin/ru
 - Um `lemming-builder` **jamais** tem permissão para marcar sua própria tarefa como `VERIFIED`. O teto de um construtor é `DEV_DONE` (uma alegação de término, não uma prova).
 - Somente o `lemming-inspector`, operando em modo *read-only* sobre o código da aplicação e apoiado pelo script determinístico `verify_wave.py`, pode promover uma tarefa para `VERIFIED` ou reprová-la como `FAILED_VALIDATION` com feedback acionável de linha e arquivo.
 
-### 4.4. Paralelismo Seguro com Propriedade Estrita de Arquivos (*Strict File Ownership*)
-Para permitir que múltiplos agentes codifiquem simultaneamente na mesma *Wave* sem sobrescrever o trabalho um do outro:
-1. O `state_manager.py validate-backlog` verifica matematicamente se há interseção de `target_files` e `test_files` entre tarefas da mesma onda.
-2. Caso não haja colisão, os Builders rodam concorrentemente (`isolation_mode: "inherit"`). Caso haja interdependência inevitável, a onda pode operar em worktrees isoladas (`isolation_mode: "share"`).
-3. As atualizações de estado em `03-backlog.json` nunca são feitas via edição direta de texto pelos subagentes, mas sim através do `state_manager.py update-task`, que utiliza bloqueio atômico de sistema operacional (`fcntl.flock`).
+### 4.4. Paralelismo Seguro com Auto-Particionamento & *DAG Ready-Queue* (v0.3)
+Para maximizar o paralelismo e eliminar gargalos de latência (*tail latency*):
+1. **Zero Colisões na Mesma Onda (`auto_partition`):** O `state_manager.py validate-backlog` detecta automaticamente qualquer interseção de `target_files` e `test_files` na mesma onda e **auto-particiona** as tarefas conflitantes em ondas sequenciais (`isolation_mode: "inherit"`), eliminando merges arriscados de worktree.
+2. **Escalonamento por *DAG Ready-Queue* (`next-ready-tasks`):** Em vez de bloquear toda a Wave 2 esperando uma task lenta ou em retry da Wave 1, qualquer task `PENDING` cujas `depends_on` estejam `VERIFIED` e sem conflito de arquivos com tasks ativas é despachada imediatamente.
+3. **Ownership Auditado via `git diff` Real:** O `verify_wave.py` compara o `git diff` contra o baseline da run, bloqueando qualquer edição fora de `target_files ∪ test_files` (`ownership_violations`) e escaneando anti-patterns apenas nas linhas adicionadas (`+`) — evitando falsos positivos em `TODO`s legados ou atributos UI (`<input placeholder="..." />`).
+4. **Orquestração Determinística via `run_workflow` (`lemmings_workflow.py`) + Integração Nativa com Cerberus Gate:** O loop pós-aprovação roda em Python nativo com *Model Tiering* (**`flash` na 1ª tentativa do Builder $\rightarrow$ `pro` automático em retries ou tasks complexas**; `pro` para Inspector/Bomber; `flash` para Scout/Floater), relatórios intermediários compactos em JSON, **Fused Final Gate** (`Inspector` + `Bomber` combinados no lote final), **Cerberus Three-Headed Gate** opcional (`qa.cerberus_gate: "auto"` — carrega automaticamente os checklists de Segurança, Performance e Arquitetura do plugin Cerberus se instalado localmente, com *graceful fallback* caso ausente, mapeando `BLOCKED` $\rightarrow$ *Auto-Healing* e `APPROVED_WITH_WARNINGS` $\rightarrow$ ressalvas no `08-final-summary.md`), checks paralelos via `ThreadPoolExecutor` e **Short-Circuit Determinístico do Floater** (`evaluate-deploy`).
+5. **Bloqueio Atômico:** Todas as atualizações em `03-backlog.json` passam por `state_manager.py` com bloqueio de sistema operacional (`fcntl.flock`) + escrita atômica (`os.replace`).
 
 ### 4.5. *Self-Healing Loops* com *Circuit Breakers*
 Sistemas autônomos precisam saber se autocorrigir, mas também precisam saber quando parar:

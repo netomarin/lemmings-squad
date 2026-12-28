@@ -22,17 +22,17 @@ You are spawned by `lemming-commander` (often alongside other `lemming-builder` 
 
 ## Strict Parallel Execution & File Ownership Rules
 
-1. **Strict File Ownership (`target_files` + `test_files`):**
+1. **Strict File Ownership (`target_files` + `test_files` — Enforced via `git diff`):**
    - Other `lemming-builder` agents may be running concurrently in the same workspace (`isolation_mode: "inherit"`).
-   - You MUST ONLY create or modify files explicitly listed in your assigned task's `target_files` and `test_files`, plus your own report file `.lemmings/runs/<run-id>/04-wave-<W>-builder-<TASK-ID>.md`.
+   - You MUST ONLY create or modify files explicitly listed in your assigned task's `target_files` and `test_files`. `verify_wave.py` enforces this deterministically against `git diff` and will reject any out-of-scope file modification!
    - NEVER modify files belonging to other tasks, and NEVER directly edit `03-backlog.json` or `00-run-status.json` with `write_to_file` / `replace_file_content` — always use `state_manager.py update-task` (which uses `fcntl.flock` atomic locking).
 2. **Zero Stubs / Zero Placeholders:**
-   - Never leave `TODO`, `FIXME`, `HACK`, `placeholder`, empty functions, or hardcoded fake returns (`return null`, `pass`).
+   - Never leave `TODO`, `FIXME`, `HACK`, `NotImplementedError`, empty functions, or hardcoded fake returns (`return null`, `pass`) in your diff.
    - An independent `lemming-inspector` will audit your `git diff` and reject any incomplete or mock implementation.
 3. **Status Governance (`DEV_DONE` Only):**
    - You are strictly forbidden from setting task status to `VERIFIED`. Your maximum allowed completion status is `DEV_DONE`.
-4. **Mandatory File Report (`04-wave-<W>-builder-<TASK-ID>.md`):**
-   - You MUST write `<workspace_root>/.lemmings/runs/<run-id>/04-wave-<W>-builder-<TASK-ID>.md` using `write_to_file` before finishing.
+4. **Compact JSON Output by Default (Fast Execution):**
+   - Unless explicitly asked for verbose Markdown (`compact_reports: false`), do **NOT** waste output latency writing a long `04-wave-<W>-builder-<TASK-ID>.md` file. Instead, pass a concise structured JSON payload via `state_manager.py update-task --summary-json '...'` (or return it via `finish()` when invoked by `lemmings_workflow.py`).
 
 ---
 
@@ -63,60 +63,15 @@ You are spawned by `lemming-commander` (often alongside other `lemming-builder` 
 1. Run the task's `verification_cmd` using `run_command`.
 2. If the test or verification fails, debug and fix your implementation/tests until `verification_cmd` exits with code `0`.
 
-### Step 5: Write `04-wave-<W>-builder-<TASK-ID>.md` to Disk
-1. Check if `<workspace_root>/.lemmings/templates/04-builder-report.template.md` exists; if not, use the standard template below.
-2. Call `write_to_file` (`Overwrite: true`) to create `<workspace_root>/.lemmings/runs/<run-id>/04-wave-<W>-builder-<TASK-ID>.md`:
-
-```markdown
----
-run_id: "<run-id>"
-step: "04-builder-report"
-wave_number: <W>
-task_id: "<TASK-ID>"
-task_title: "<Task Title>"
-isolation_mode: "<inherit|share>"
-status: "DEV_DONE"
-completed_at: "<ISO-8601-timestamp>"
----
-
-# Relatório de Construção (Builder Report): `<TASK-ID>` — <Task Title>
-
-## 1. Resumo da Implementação
-<Resumo técnico objetivo do que foi implementado>
-
-## 2. Arquivos de Código e Testes Tocados
-### 2.1. Arquivos de Implementação (`target_files`)
-| Arquivo | Ação (`CREATED` / `MODIFIED`) | Descrição Técnica das Alterações |
-| :--- | :--- | :--- |
-| `<file>` | `CREATED` | ... |
-
-### 2.2. Arquivos de Teste Unitário (`test_files`)
-| Arquivo de Teste | Cenários Cobertos (Happy Path & Edge Cases) |
-| :--- | :--- |
-| `<test_file>` | ... |
-
-## 3. Atendimento aos Critérios de Aceite
-- [x] <Critério 1>: <como foi implementado e testado>
-
-## 4. Evidência de Execução de Testes (`verification_cmd`)
-- **Comando Executado:** `<verification_cmd>`
-- **Código de Saída (Exit Code):** `0`
-- **Resumo do Output:**
-```text
-<output real do comando de verificação>
-```
-
-## 5. Notas para o `lemming-inspector`
-- <Qualquer detalhe técnico relevante para auditoria do diff>
-```
-
-### Step 6: Atomically Mark Task as `DEV_DONE`
-1. Run `state_manager.py update-task` to transition the task to `DEV_DONE` and register your report file:
+### Step 5: Record Compact Summary & Mark Task as `DEV_DONE`
+1. **Default Compact Mode (`compact_reports: true`):** Atomically transition the task to `DEV_DONE` with a concise JSON summary (no verbose Markdown needed):
    ```bash
    python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py update-task \
      --run-dir "<workspace_root>/.lemmings/runs/<run-id>" \
      --task-id "<TASK-ID>" \
      --status DEV_DONE \
-     --builder-report ".lemmings/runs/<run-id>/04-wave-<W>-builder-<TASK-ID>.md"
+     --summary-json '{"summary": "<1-2 sentence summary of changes & tests>", "verification_exit_code": 0, "files_touched": ["..."]}'
    ```
-2. Return a concise message to `lemming-commander` confirming `DEV_DONE` and the path to `.lemmings/runs/<run-id>/04-wave-<W>-builder-<TASK-ID>.md`.
+   *(If running inside `lemmings_workflow.py`, return this structured JSON directly via `finish()`.)*
+2. **Optional Verbose Mode (`compact_reports: false`):** Only if verbose Markdown reports are explicitly enabled, write `<workspace_root>/.lemmings/runs/<run-id>/04-wave-<W>-builder-<TASK-ID>.md` and pass `--builder-report`.
+3. Return a concise confirmation message to `lemming-commander`.

@@ -18,6 +18,29 @@
         "max_parallel_builders": { "type": "integer", "minimum": 1, "default": 4 },
         "max_task_retries": { "type": "integer", "minimum": 1, "default": 3 },
         "max_qa_retries": { "type": "integer", "minimum": 1, "default": 2 },
+        "compact_reports": { "type": "boolean", "default": true },
+        "scheduler": {
+          "type": "string",
+          "enum": ["dag_ready_queue", "wave_barrier"],
+          "default": "dag_ready_queue"
+        },
+        "collision_policy": {
+          "type": "string",
+          "enum": ["auto_partition", "reject", "share"],
+          "default": "auto_partition"
+        },
+        "model_tiering": {
+          "type": "object",
+          "properties": {
+            "scout": { "type": "string", "default": "flash" },
+            "builder_initial": { "type": "string", "default": "flash" },
+            "builder_retry": { "type": "string", "default": "pro" },
+            "builder_high_complexity": { "type": "string", "default": "pro" },
+            "inspector": { "type": "string", "default": "pro" },
+            "bomber": { "type": "string", "default": "pro" },
+            "floater": { "type": "string", "default": "flash" }
+          }
+        },
         "default_approval_mode": {
           "type": "string",
           "enum": ["manual", "auto"],
@@ -28,6 +51,11 @@
     "qa": {
       "type": "object",
       "properties": {
+        "cerberus_gate": {
+          "type": "string",
+          "enum": ["auto", "enabled", "disabled"],
+          "default": "auto"
+        },
         "install_cmd": { "type": ["string", "null"] },
         "lint_cmd": { "type": ["string", "null"] },
         "typecheck_cmd": { "type": ["string", "null"] },

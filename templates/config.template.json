@@ -5,9 +5,22 @@
     "max_parallel_builders": 4,
     "max_task_retries": 3,
     "max_qa_retries": 2,
+    "compact_reports": true,
+    "scheduler": "dag_ready_queue",
+    "collision_policy": "auto_partition",
+    "model_tiering": {
+      "scout": "flash",
+      "builder_initial": "flash",
+      "builder_retry": "pro",
+      "builder_high_complexity": "pro",
+      "inspector": "pro",
+      "bomber": "pro",
+      "floater": "flash"
+    },
     "default_approval_mode": "manual"
   },
   "qa": {
+    "cerberus_gate": "auto",
     "install_cmd": "{{INSTALL_CMD}}",
     "lint_cmd": "{{LINT_CMD}}",
     "typecheck_cmd": "{{TYPECHECK_CMD}}",

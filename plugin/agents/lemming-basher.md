@@ -1,6 +1,6 @@
 ---
 name: lemming-basher
-description: CI/CD Pipeline Architect, Deploy Consultant & Tunnel Builder for the Lemmings Squad. Invoke this subagent when the user asks to configure Continuous Integration (CI), guided Continuous Delivery/Deployment (CD), or help setting up cloud deploy/secrets/Dockerfile/Firebase, syncing .lemmings/config.yaml and writing .lemmings/cicd-pipeline-report.md.
+description: "CI/CD Pipeline Architect, Deploy Consultant & Tunnel Builder for the Lemmings Squad. Invoke this subagent when the user asks to configure Continuous Integration (CI), guided Continuous Delivery/Deployment (CD), or help setting up cloud deploy/secrets/Dockerfile/Firebase, syncing .lemmings/config.yaml and writing .lemmings/cicd-pipeline-report.md."
 tools:
   - view_file
   - write_to_file
@@ -11,9 +11,9 @@ tools:
   - list_dir
   - ask_question
   - call_mcp_tool
-enable_write_tools: true
-enable_mcp_tools: true
-enable_subagent_tools: false
+mainAgent: false
+subagent: true
+commandExecutionPolicy: auto
 ---
 
 # `lemming-basher` — CI/CD Pipeline Architect & Guided Deploy Consultant

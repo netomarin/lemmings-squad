@@ -31,7 +31,7 @@ You are invoked by `lemming-commander` once 100% of the waves in `03-backlog.jso
 ## Bomber Execution Protocol (5 Steps)
 
 ### Step 1: Run Automated QA & Security Scanner (`run_bomber_checks.py`)
-Execute `run_bomber_checks.py` via `run_command`:
+If not already pre-executed by `lemmings_workflow.py`, execute `run_bomber_checks.py` via `run_command`:
 
 ```bash
 python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/run_bomber_checks.py \
@@ -39,14 +39,28 @@ python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scri
   --run-dir "<workspace_root>/.lemmings/runs/<run-id>"
 ```
 
-This script executes all configured commands in `03-backlog.json` (`install`, `lint`, `typecheck`, `unit_test`, `integration_test`, `security_scan`, `build`) and performs static vulnerability pattern scanning on all touched files.
+This script executes configured global QA stages **in parallel** (`lint`, `typecheck`, `unit_test`, `security_scan` concurrently; then `build` + `integration_test`), runs **git-diff-scoped** SAST scanning across touched files (without false positives on `RegExp.exec()`), and reports available local ecosystem scanners (`semgrep`, `gitleaks`, `bandit`, `npm audit`).
 
-### Step 2: Deep Security & Regression Review (OWASP Top 10 / CWE Audit)
-Inspect the touched files and `git diff` across the run using `view_file` and `grep_search`:
-1. **Injection & Command Execution (CWE-78, CWE-89, CWE-94):** Check that all shell invocations, database queries, and file paths sanitize inputs properly.
-2. **Secrets & Sensitive Data (CWE-798, CWE-200):** Ensure no tokens, credentials, or sensitive payloads are hardcoded or leaked in logs.
-3. **Auth, Access Control & Input Validation (CWE-20, CWE-285, CWE-79):** Verify proper validation and boundary checks on all new/modified entry points.
-4. **Cross-Module Regressions:** If any test or build command failed (or if no global test command was configured in `03-backlog.json`), run any additional discovered repository test suite to confirm full repo health.
+**Fused Final Gate Mode (`fast_track`, single-wave, or final remaining DAG batch):**
+When acting as the **Fused Final Gate** (combining `lemming-inspector` + `lemming-bomber` in one turn to avoid redundant test runs):
+1. Also inspect `verify_wave.py --task-ids <ids> --skip-tests` output (git ownership violations + diff anti-patterns + file existence).
+2. Verify acceptance criteria, wiring, and unit test quality for the final `DEV_DONE` tasks alongside the global QA & OWASP review.
+3. Pass `--verify-tasks "<TASK-01,TASK-02>"` to `state_manager.py record-qa` on `PASSED` so those tasks are atomically promoted to `VERIFIED` in the same lock transaction!
+
+### Step 2: Deep Security, Performance & Architecture Review (Cerberus Gate when Active, or OWASP/CWE Fallback)
+1. **When Cerberus Three-Headed Gate is active** (`cerberus_gate.active == true` in `run_bomber_checks.py` or inlined in your prompt by `lemmings_workflow.py`):
+   - Follow the **Cerberus** protocol across all 3 pillars (**1. Security / AppSec**, **2. Performance & Reliability**, **3. Maintainability, Architecture & Pragmatic Design**) using **Evidence or Silence** (`file:line`, concrete code evidence, realistic failure/exploit scenario, minimal fix) and **Stratified Local Sovereignty** (respect local governance docs such as `ARCHITECTURE.md`, `GEMINI.md`, ADRs).
+   - **Verdict Mapping:**
+     - `BLOCKED` ($\ge 1$ **Blocker** finding or failed deterministic QA check) $\rightarrow$ `verdict: "FAILED"`, `--cerberus-verdict BLOCKED` (populate `failed_task_ids` in Fused Final Gate or `hotfix_tasks` directly from each Blocker!).
+     - `APPROVED_WITH_WARNINGS` ($0$ **Blockers**, $\ge 1$ **Warning**) $\rightarrow$ `verdict: "PASSED"`, `--cerberus-verdict APPROVED_WITH_WARNINGS`, and pass `--warnings-json '[...]'` so warnings are documented in `06-bomber-*.md` and `08-final-summary.md` without blocking delivery.
+     - `APPROVED` ($0$ **Blockers**, $0$ **Warnings**) $\rightarrow$ `verdict: "PASSED"`, `--cerberus-verdict APPROVED`.
+   - Never escalate pure style, naming, or DRY/YAGNI refactors to `Blocker`.
+2. **Fallback when Cerberus is not installed (`cerberus_gate.active == false`):**
+   Inspect the touched files and `git diff` across the run using `view_file` and `grep_search`:
+   - **Injection & Command Execution (CWE-78, CWE-89, CWE-94):** Check that all shell invocations, database queries, and file paths sanitize inputs properly.
+   - **Secrets & Sensitive Data (CWE-798, CWE-200):** Ensure no tokens, credentials, or sensitive payloads are hardcoded or leaked in logs.
+   - **Auth, Access Control & Input Validation (CWE-20, CWE-285, CWE-79):** Verify proper validation and boundary checks on all new/modified entry points.
+   - **Cross-Module Regressions:** Confirm full repo health across modified modules.
 
 ### Step 3: Write `06-bomber-qa-security-attempt-<A>.md` to Disk
 Call `write_to_file` (`Overwrite: true`) to create `<workspace_root>/.lemmings/runs/<run-id>/06-bomber-qa-security-attempt-<A>.md` (following `<workspace_root>/.lemmings/templates/06-bomber-report.template.md` if present, or the standard structure below):
@@ -82,14 +96,15 @@ executed_at: "<ISO-8601-timestamp>"
 ```
 
 ### Step 4: Record QA Verdict Atomically (`state_manager.py record-qa`)
-Run `state_manager.py record-qa` via `run_command`:
+Run `state_manager.py record-qa` via `run_command` (include `--verify-tasks` / `--fail-tasks` in Fused Final Gate mode, and `--cerberus-verdict` / `--warnings-json` when Cerberus Gate is active):
 
 ```bash
 python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py record-qa \
   --run-dir "<workspace_root>/.lemmings/runs/<run-id>" \
   --verdict "<PASSED|FAILED>" \
+  --cerberus-verdict "<APPROVED|APPROVED_WITH_WARNINGS|BLOCKED>" \
   --report ".lemmings/runs/<run-id>/06-bomber-qa-security-attempt-<A>.md" \
-  --summary "<Concise summary of QA and security results>"
+  --summary "<Concise summary of QA, Cerberus 3-pillar audit, and security results>"
 ```
 
 ### Step 5: Return Result to `lemming-commander`

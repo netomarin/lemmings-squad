@@ -1,7 +1,7 @@
 {
   "name": "lemmings-squad",
   "displayName": "Lemmings Squad — Multi-Agent SDLC & Spec Dashboard",
-  "version": "0.2.0",
-  "description": "Autonomous multi-agent software development lifecycle squad (Stage 0 Adaptive Triage, Grill-Me Interview, Commander, Scout, Builder, Inspector, Bomber, Floater, Basher & Local Spec Lifecycle Dashboard).",
+  "version": "0.3.0",
+  "description": "High-performance autonomous multi-agent SDLC squad with Stage 0 Adaptive Triage, DAG Ready-Queue Scheduling, Model Tiering (Fast-on-First-Try / Pro-on-Retry), Git-Diff Zero-Trust Ownership Audits, Fused Final Gate, run_workflow Orchestration & Local Spec Lifecycle Dashboard.",
   "logo": "assets/logo.svg"
 }

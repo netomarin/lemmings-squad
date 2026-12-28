@@ -39,12 +39,12 @@ When the user asks for an alteration, bugfix, refactoring, or feature **without*
    - **Never ask the user what can be answered by reading the code.**
 2. **Triage Execution Tier (`DIRECT` vs `FAST_TRACK` vs `FULL_SQUAD`):**
    - **`DIRECT` (Bypass Lemmings — Antigravity Native Flow):**
-     - If the change is trivial/localized (1–2 files, $\le 30$ lines of code, clear scope, no cross-module impact), **do NOT initialize a Lemmings run**.
-     - Tell the user in 1 concise sentence why Lemmings is bypassed and what minimum action + verification test you will perform, then execute it directly in Antigravity's standard flow.
-   - **`FAST_TRACK` (Streamlined 1-Wave Lemmings — `--mode fast_track`):**
-     - For contained bugfixes or small features (2–4 files in a single module, 1 Wave with 1–2 tasks) that benefit from Zero-Trust Builder + Inspector validation without needing a separate `lemming-scout` subagent.
-   - **`FULL_SQUAD` (Full Multi-Wave Lemmings — `--mode full`):**
-     - For multi-layer features (DDD), multi-module refactorings, architectural changes, or complex specs.
+     - If the change is localized and low-risk ($\le 3$ files, $\le 100$ lines of straightforward logic, clear scope, zero cross-module contract change), **do NOT initialize a Lemmings run**.
+     - Tell the user in 1 concise sentence why Lemmings is bypassed and what minimum action + verification test you will perform, execute it directly in Antigravity's standard flow, and log `state_manager.py record-direct`.
+   - **`FAST_TRACK` (Streamlined 1-Wave Lemmings + Fused Final Gate — `--mode fast_track`):**
+     - For contained bugfixes or small-to-medium features (2–5 files in a single module, 1 Wave) that benefit from Zero-Trust validation without spawning `lemming-scout` or duplicating Inspector + Bomber test runs.
+   - **`FULL_SQUAD` (Full DAG Lemmings via `run_workflow` — `--mode full`):**
+     - For multi-layer features (DDD), multi-module refactorings, security-critical workflows, or complex specs.
 3. **Grill-Me Requirement Interview (When Decisions or Edge Cases Are Open):**
    - Walk down the open branches of the decision tree with the user before writing the plan.
    - Always provide a `(Recommended)` option first in `ask_question`, grounded in what you found in the codebase.
@@ -90,7 +90,7 @@ Every step and subagent in a Lemmings run MUST persist its output as physical, s
 
 ### Step 2: Reconnaissance (`FULL_SQUAD` vs `FAST_TRACK`)
 - **If `execution_mode == "full"`:**
-  1. Call `invoke_subagent` with `TypeName: "lemming-scout"` and `Workspace: "inherit"`.
+  1. Call `invoke_subagent` with `TypeName: "lemming-scout"`, `Workspace: "inherit"`, and `Model: "flash"` (Model Tiering: fast reconnaissance).
      - Explicitly instruct `lemming-scout` to read `spec_source` (either the user's spec file or `.lemmings/runs/<run-id>/00-request-spec.md`) and write `<workspace_root>/.lemmings/runs/<run-id>/01-scout-report.md` using `write_to_file` before finishing.
   2. Wait for `lemming-scout` to finish and verify via `view_file` that `<workspace_root>/.lemmings/runs/<run-id>/01-scout-report*.md` exists on disk.
 - **If `execution_mode == "fast_track"`:**
@@ -117,83 +117,82 @@ Every step and subagent in a Lemmings run MUST persist its output as physical, s
 ### Step 5: Write `<workspace_root>/.lemmings/runs/<run-id>/03-backlog.json`
 Call `write_to_file` (`Overwrite: true`) to create `<workspace_root>/.lemmings/runs/<run-id>/03-backlog.json` containing `run_id`, `step: "03-backlog"`, `spec_path`, `plan_path`, `execution_mode`, `status: "READY"`, `config`, and `waves[]`.
 
-### Step 6: Validate Backlog DAG & Auto-Render `03-backlog.md`
+### Step 6: Validate Backlog DAG (Auto-Partition Collisions) & Auto-Render `03-backlog.md`
 Automatically run `state_manager.py validate-backlog` via `run_command`:
 ```bash
 python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py validate-backlog \
   --run-dir "<workspace_root>/.lemmings/runs/<run-id>"
 ```
+By default (`--collision-policy auto_partition`), any same-wave `target_files`/`test_files` overlap is automatically split into sequential collision-free waves (`isolation_mode: "inherit"`), eliminating risky worktree merges. Use `--strict-no-collisions` to fail validation on overlaps.
 
 ---
 
-## Stages 3 & 4: Parallel Wave Implementation (`lemming-builder`) & Zero-Trust Validation Loop (`lemming-inspector`)
+## Stages 3, 4, 5 & 6: High-Performance Execution (`run_workflow` Preferred)
 
-Execute the following Wave Loop until `next-wave` returns `"status": "ALL_WAVES_VERIFIED"` or `"status": "HALTED"`:
+### Preferred Path — Deterministic Python `run_workflow` (`lemmings_workflow.py`)
+After `validate-backlog` succeeds, invoke Antigravity's `run_workflow` tool to run the entire post-approval lifecycle deterministically in Python without spending Commander LLM turns on mechanical DAG polling:
+- **`ScriptPath`:** `~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/lemmings_workflow.py`
+- **`Args`:** `{"workspace": "<workspace_root>", "run_id": "<run-id>"}`
+- **`Description`:** `"Execute Lemmings Squad DAG pipeline for <run-id>"`
 
-### Step 7: Query Next Wave & Dispatch Parallel `lemming-builder` Subagents
-1. Run `state_manager.py next-wave`:
+`lemmings_workflow.py` automatically runs:
+1. **DAG Ready-Queue Scheduling (`state_manager.py next-ready-tasks`)** — eliminates Wave Barrier straggler latency.
+2. **Model Tiering** (`flash` on Builder attempt 1 $\rightarrow$ `pro` on retry/high-complexity; `pro` for Inspector/Bomber; `flash` for Floater).
+3. **Compact JSON Reports** (`finish` JSON schemas persisted via `update-task --summary-json`, eliminating verbose `04-*.md`/`05-*.md` latency).
+4. **Fused Final Gate** (merges `Inspector` + `Bomber` on `fast_track`, single-wave, or final remaining batch).
+5. **Deterministic Floater Short-Circuit** (`evaluate-deploy` skips spawning `lemming-floater` in 10ms when deploy is disabled/`none`).
+6. **Final Consolidated Summary (`08-final-summary.md`)** via `finalize-run`.
+
+---
+
+### Fallback Path — Manual Subagent Loop (when `run_workflow` is unavailable)
+
+### Step 7: Query DAG Ready-Queue & Dispatch Parallel `lemming-builder` Subagents
+1. Run `state_manager.py next-ready-tasks`:
    ```bash
-   python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py next-wave \
+   python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py next-ready-tasks \
      --run-dir "<workspace_root>/.lemmings/runs/<run-id>"
    ```
-2. If `"status": "WAVE_READY"`:
-   - Launch **ALL tasks in `executable_tasks` concurrently in a SINGLE `invoke_subagent` call** (`TypeName: "lemming-builder"`, `Workspace: <isolation_mode>`).
-   - Wait for all `lemming-builder` subagents in Wave $W$ to complete, merge worktrees if `isolation_mode == "share"`, and verify that every task in Wave $W$ has its `04-wave-<W>-builder-<TASK-ID>.md` file on disk and status `DEV_DONE`.
+2. If `"status": "TASKS_READY"`:
+   - Launch **ALL tasks in `executable_tasks` concurrently** via `invoke_subagent` (`TypeName: "lemming-builder"`, `Workspace: "inherit"`, `Model: task["recommended_model"]`).
+   - Builders persist concise JSON summaries via `state_manager.py update-task --status DEV_DONE --summary-json '...'`.
 
-### Step 8: Dispatch `lemming-inspector` (Zero-Trust Wave Gate -> `05-wave-<W>-inspector-attempt-<A>.md`)
-Once all tasks in Wave $W$ are `DEV_DONE`:
-1. Call `invoke_subagent` with `TypeName: "lemming-inspector"` and `Workspace: "inherit"`.
-   - Instruct `lemming-inspector` to run `verify_wave.py`, inspect code/wiring/tests, write `<workspace_root>/.lemmings/runs/<run-id>/05-wave-<W>-inspector-attempt-<A>.md`, update each task via `state_manager.py update-task` (`VERIFIED` or `FAILED_VALIDATION`), and run `state_manager.py check-wave-gate`.
-2. Wait for `lemming-inspector` to complete.
+### Step 8: Zero-Trust Audit (`lemming-inspector` OR Fused Final Gate)
+When `"status": "INSPECTION_READY"`:
+- **If `"can_use_fused_final_gate": true`:** Skip spawning a separate `lemming-inspector` and go straight to **Step 10** (`lemming-bomber` in Fused Final Gate mode, passing `--verify-tasks` to `record-qa`).
+- **Otherwise:** Invoke `lemming-inspector` (`TypeName: "lemming-inspector"`, `Workspace: "inherit"`, `Model: "pro"`) to run `verify_wave.py --task-ids ...` (parallel test execution + real `git diff` file ownership enforcement), inspect code/wiring/tests, and call `state_manager.py update-task`. Then loop back to **Step 7**.
 
-### Step 9: Evaluate Wave Gate (`PASSED` vs `RETRY_REQUIRED` vs `CIRCUIT_BREAKER`)
-- **`"gate": "PASSED"`:** Loop back to **Step 7** (`next-wave`) to start Wave $W+1$ (or proceed to **Stage 5 (Step 10)** when `"ALL_WAVES_VERIFIED"`).
-- **`"gate": "RETRY_REQUIRED"`:** Loop back to **Step 7** (`next-wave`) to re-dispatch `lemming-builder` only for the `FAILED_VALIDATION` tasks of Wave $W$.
-- **`"gate": "CIRCUIT_BREAKER"`:** Stop execution and notify the user.
+### Step 9: Evaluate Circuit Breaker
+- If `next-ready-tasks` returns `"status": "HALTED"`, stop execution and notify the user.
 
 ---
 
 ## Stage 5: Full Repository QA, Security Vulnerability Scan & Auto-Healing (`lemming-bomber`)
 
-When all backlog waves are `VERIFIED` (`"status": "ALL_WAVES_VERIFIED"`):
+When all tasks are `VERIFIED` (or `can_use_fused_final_gate: true`):
 
 ### Step 10: Dispatch `lemming-bomber` (`06-bomber-qa-security-attempt-<A>.md`)
-1. Determine the QA attempt number $A$ (`qa_attempts + 1`, starting at `1`).
-2. Call `invoke_subagent` with `TypeName: "lemming-bomber"` and `Workspace: "inherit"`:
-   - Pass `<workspace_root>`, `<run-id>`, QA attempt `<A>`, and target report path `<workspace_root>/.lemmings/runs/<run-id>/06-bomber-qa-security-attempt-<A>.md`.
-   - Instruct `lemming-bomber` to:
-     1. Run `run_bomber_checks.py --workspace "<workspace_root>" --run-dir "<workspace_root>/.lemmings/runs/<run-id>"`.
-     2. Perform semantic OWASP Top 10 / CWE security review and regression checks across all touched files.
-     3. Write `<workspace_root>/.lemmings/runs/<run-id>/06-bomber-qa-security-attempt-<A>.md`.
-     4. Run `state_manager.py record-qa --run-dir "<workspace_root>/.lemmings/runs/<run-id>" --verdict <PASSED|FAILED> --report ".lemmings/runs/<run-id>/06-bomber-qa-security-attempt-<A>.md" --summary "..."`.
-3. Wait for `lemming-bomber` to complete and verify that `06-bomber-qa-security-attempt-<A>.md` exists on disk.
+1. Call `invoke_subagent` with `TypeName: "lemming-bomber"`, `Workspace: "inherit"`, and `Model: "pro"`.
+2. `lemming-bomber` runs `run_bomber_checks.py --include-cerberus-context` (parallel QA phases + git-diff-scoped SAST + automatic **Cerberus Three-Headed Gate** discovery when installed, with graceful fallback otherwise), audits Security/Performance/Architecture (plus `verify_wave.py --skip-tests` ownership/diff audit if Fused Final Gate), writes `06-bomber-qa-security-attempt-<A>.md`, and calls `state_manager.py record-qa` (with `--verify-tasks`/`--fail-tasks` and `--cerberus-verdict`/`--warnings-json`).
 
 ### Step 11: Evaluate Bomber Verdict & Auto-Healing (`Hotfix Wave`)
-Inspect the `action` returned by `state_manager.py record-qa`:
-- **`"action": "PROCEED_TO_DEPLOY_OR_FINISH"` (`verdict: "PASSED"`):**
-  - Proceed immediately to **Stage 6 (Step 12 & Step 13)**.
-- **`"action": "CREATE_HOTFIX_WAVE"` (`verdict: "FAILED"`, `qa_attempt <= max_qa_retries`):**
-  - Automatically create a corrective **Hotfix Wave** using `state_manager.py add-hotfix-wave`:
-    ```bash
-    python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py add-hotfix-wave \
-      --run-dir "<workspace_root>/.lemmings/runs/<run-id>" \
-      --tasks-json '[{"id": "TASK-HF<A>", "title": "<Hotfix Title>", "description": "<Exact fix for QA/security failure>", "target_files": ["..."], "test_files": ["..."], "acceptance_criteria": ["..."], "verification_cmd": "..."}]'
-    ```
-  - Immediately loop back to **Step 7** (`next-wave`) to run `lemming-builder` + `lemming-inspector` on the Hotfix Wave, and then re-run **Step 10** (`lemming-bomber`)!
-- **`"action": "CIRCUIT_BREAKER"` (`qa_attempt > max_qa_retries`):**
-  - Stop execution and notify the user with the link to `06-bomber-qa-security-attempt-<A>.md`.
+- **`"action": "PROCEED_TO_DEPLOY_OR_FINISH"`:** Proceed to **Stage 6 (Step 12)**.
+- **`"action": "CREATE_HOTFIX_WAVE"`:** Call `state_manager.py add-hotfix-wave` and loop back to **Step 7**.
+- **`"action": "CIRCUIT_BREAKER"`:** Stop execution and notify the user with the link to `06-bomber-qa-security-attempt-<A>.md`.
 
 ---
 
-## Stage 6: Conditional Staging/Test Deployment (`lemming-floater`) & Final Consolidated Summary (`08-final-summary.md`)
+## Stage 6: Deterministic Deploy Short-Circuit (`evaluate-deploy`), `lemming-floater` & Final Summary (`08-final-summary.md`)
 
-When `lemming-bomber` passes (`06_QA_SECURITY_PASSED`):
-
-### Step 12: Dispatch `lemming-floater` (`07-floater-deploy-<env>.md`)
-1. Call `invoke_subagent` with `TypeName: "lemming-floater"` and `Workspace: "inherit"`:
-   - Pass `<workspace_root>`, `<run-id>`, and target `deploy_target` (`none`, `test`, `staging`, `homolog`).
-   - Instruct `lemming-floater` to evaluate the deployment policy, execute the deploy + smoke test if configured (or mark `SKIPPED` if policy is `never`/`on_param` with `none`), write `<workspace_root>/.lemmings/runs/<run-id>/07-floater-deploy-<env>.md`, and run `state_manager.py record-deploy`.
-2. Wait for `lemming-floater` to complete and verify that `07-floater-deploy-<env>.md` exists on disk.
+### Step 12: Run Deterministic Deploy Short-Circuit BEFORE Spawning `lemming-floater`
+1. Run `state_manager.py evaluate-deploy`:
+   ```bash
+   python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py evaluate-deploy \
+     --workspace "<workspace_root>" \
+     --run-dir "<workspace_root>/.lemmings/runs/<run-id>"
+   ```
+2. **If `"should_invoke_floater": false`:** Deploy has already been deterministically recorded as `SKIPPED` (`07-floater-deploy-none.md`) with zero LLM overhead — proceed immediately to **Step 13**.
+3. **If `"should_invoke_floater": true`:** Invoke `lemming-floater` (`TypeName: "lemming-floater"`, `Workspace: "inherit"`, `Model: "flash"`) to run `check_deploy_readiness.py`, execute deploy + smoke test, write `07-floater-deploy-<env>.md`, and call `state_manager.py record-deploy`.
 
 ### Step 13: Finalize Run & Generate `08-final-summary.md`
 1. Run `state_manager.py finalize-run` via `run_command` to generate `<workspace_root>/.lemmings/runs/<run-id>/08-final-summary.md` and mark `00-run-status.json` as `"status": "COMPLETED"`, `"current_step": "08_COMPLETED"`:
@@ -203,4 +202,4 @@ When `lemming-bomber` passes (`06_QA_SECURITY_PASSED`):
      --summary "<Resumo executivo das entregas, cobertura de testes, veredito de segurança e deploy>" \
      --overwrite-summary
    ```
-2. Present a final summary to the user with clickable `file://` links to `08-final-summary.md`, `07-floater-deploy-<env>.md`, `06-bomber-qa-security-attempt-<A>.md`, `03-backlog.md`, and `00-run-status.json`.
+2. Present a final summary to the user with clickable `file://` links to `08-final-summary.md`, `06-bomber-qa-security-attempt-<A>.md`, `03-backlog.md`, and `00-run-status.json`.
