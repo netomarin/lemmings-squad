@@ -657,9 +657,11 @@ def register_workspace_globally(workspace: Path) -> None:
 def _run_git_text(workspace: Path, args: List[str]) -> str:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(workspace), *args],
+            ["git", "-c", "core.quotepath=false", "-C", str(workspace), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
             check=False,
         )
@@ -2674,6 +2676,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     parser = build_parser()
     args = parser.parse_args()
     try:

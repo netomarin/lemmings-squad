@@ -107,6 +107,8 @@ def run_shell_step(key: str, label: str, cmd: str, cwd: Path, timeout_sec: int =
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
             check=False,
         )
@@ -401,6 +403,10 @@ def execute_bomber_suite(
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Lemmings Squad Full QA & Security Scanner")
     parser.add_argument("--workspace", required=True, help="Target repository root path")
     parser.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")

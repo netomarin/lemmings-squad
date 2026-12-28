@@ -93,6 +93,8 @@ def run_verification_command(cmd: str, cwd: Path, timeout_sec: int = 120) -> Dic
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
             check=False,
         )
@@ -173,14 +175,15 @@ def audit_wave(
         for t in w.get("tasks", []):
             if t in tasks_to_audit or t.get("status") in ("VERIFIED", "DEV_DONE", "IN_PROGRESS"):
                 for f in t.get("target_files", []) + t.get("test_files", []):
-                    allowed_run_files.add(str(f).replace("\\", "/"))
+                    allowed_run_files.add(_git_audit.normalize_rel_path(f))
 
+    norm_dirty = {_git_audit.normalize_rel_path(f) for f in baseline_dirty_files}
     ownership_violations: List[str] = []
     if git_available:
         for fpath in sorted(git_changed_files):
             if fpath.startswith(".lemmings/") or fpath == ".lemmings" or fpath.startswith(".git/"):
                 continue
-            if fpath in baseline_dirty_files:
+            if fpath in norm_dirty:
                 continue
             if fpath not in allowed_run_files:
                 ownership_violations.append(fpath)
@@ -189,7 +192,7 @@ def audit_wave(
     all_target_files_existing: List[str] = []
     for task in tasks_to_audit:
         for rel_path in task.get("target_files", []):
-            norm_p = str(rel_path).replace("\\", "/")
+            norm_p = _git_audit.normalize_rel_path(rel_path)
             abs_p = _git_audit.resolve_safe_workspace_file(workspace, norm_p)
             if abs_p.exists() and abs_p.is_file() and norm_p not in all_target_files_existing:
                 all_target_files_existing.append(norm_p)
@@ -241,7 +244,7 @@ def audit_wave(
                 empty_files.append(rel_path)
 
         for rel_path in target_files:
-            norm_p = str(rel_path).replace("\\", "/")
+            norm_p = _git_audit.normalize_rel_path(rel_path)
             abs_p = _git_audit.resolve_safe_workspace_file(workspace, norm_p)
             if abs_p.exists() and abs_p.is_file():
                 mode, hits = scan_file_with_precomputed_diff(
@@ -300,6 +303,10 @@ def audit_wave(
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Lemmings Squad Zero-Trust Wave & Task Pre-Auditor")
     parser.add_argument("--workspace", required=True, help="Target repository root path")
     parser.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")

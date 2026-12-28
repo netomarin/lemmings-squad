@@ -15,8 +15,14 @@ from pathlib import Path
 import re
 import subprocess
 from typing import Any, Dict, List, Optional, Set, Tuple
+import unicodedata
 
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def normalize_rel_path(raw: str) -> str:
+    """Normalize path separators to POSIX '/' and Unicode to NFC (handles Windows UTF-8 & macOS NFD)."""
+    return unicodedata.normalize("NFC", str(raw).strip().replace("\\", "/"))
 
 
 def resolve_safe_workspace_file(workspace: Path, rel_path: str) -> Path:
@@ -35,6 +41,8 @@ def run_git(workspace: Path, args: List[str], timeout_sec: int = 15) -> Tuple[in
             cwd=str(workspace),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
             check=False,
         )
@@ -128,21 +136,21 @@ def get_git_changed_files(
         rc, out = run_git(workspace, ["diff", "--name-only", ref])
         if rc == 0:
             for line in out.splitlines():
-                norm = line.strip().replace("\\", "/")
+                norm = normalize_rel_path(line)
                 if norm:
                     changed.add(norm)
     else:
         rc, out = run_git(workspace, ["diff", "--cached", "--name-only"])
         if rc == 0:
             for line in out.splitlines():
-                norm = line.strip().replace("\\", "/")
+                norm = normalize_rel_path(line)
                 if norm:
                     changed.add(norm)
 
     rc_u, out_u = run_git(workspace, ["ls-files", "--others", "--exclude-standard"])
     if rc_u == 0:
         for line in out_u.splitlines():
-            norm = line.strip().replace("\\", "/")
+            norm = normalize_rel_path(line)
             if norm:
                 changed.add(norm)
 
@@ -165,7 +173,7 @@ def batch_get_git_added_lines(
       - Returns None if full-file scanning should be used (non-git workspace, no commit ref,
         or untracked new file).
     """
-    normalized = [str(p).replace("\\", "/") for p in rel_paths]
+    normalized = [normalize_rel_path(p) for p in rel_paths]
     result: Dict[str, Optional[List[Tuple[int, str]]]] = {p: None for p in normalized}
     if not normalized:
         return result
@@ -185,7 +193,7 @@ def batch_get_git_added_lines(
         return result
 
     tracked_set: Set[str] = {
-        line.strip().replace("\\", "/") for line in out_ls.splitlines() if line.strip()
+        normalize_rel_path(line) for line in out_ls.splitlines() if line.strip()
     }
     tracked_requested = [p for p in normalized if p in tracked_set]
     if not tracked_requested:
@@ -218,7 +226,7 @@ def batch_get_git_added_lines(
                 target = target[1:-1]
             if target.startswith("b/"):
                 target = target[2:]
-            target = target.replace("\\", "/")
+            target = normalize_rel_path(target)
             if target in result and result[target] is not None:
                 current_file = target
             else:

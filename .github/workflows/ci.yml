@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test-matrix:
     name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})

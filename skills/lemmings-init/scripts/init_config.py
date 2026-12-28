@@ -940,7 +940,7 @@ def generate_cicd_pipelines(
                 overall_mode = "Incremental Update"
             pipeline_records.append(
                 {
-                    "file": str(ci_file.relative_to(workspace)),
+                    "file": ci_file.relative_to(workspace).as_posix(),
                     "type": "CI (Continuous Integration)",
                     "triggers": "`push` em qualquer branch (`**`), `pull_request` e Gate completo na `main`",
                     "mode": mode,
@@ -953,7 +953,7 @@ def generate_cicd_pipelines(
                 overall_mode = "Incremental Update"
             pipeline_records.append(
                 {
-                    "file": str(cd_file.relative_to(workspace)),
+                    "file": cd_file.relative_to(workspace).as_posix(),
                     "type": f"CD ({cfg['deploy'].get('cloud_target', 'custom')})",
                     "triggers": "`push` na `main` (Staging), tag `v*` e `workflow_dispatch` (Staging/Prod)",
                     "mode": mode,
@@ -1375,11 +1375,11 @@ def main() -> int:
 
     if not yaml_path.exists() or args.force or has_cd_overrides or args.with_cd:
         yaml_path.write_text(render_yaml(cfg), encoding="utf-8")
-        created_files.append(str(yaml_path.relative_to(workspace)))
+        created_files.append(yaml_path.relative_to(workspace).as_posix())
 
     if not json_path.exists() or args.force or has_cd_overrides or args.with_cd:
         json_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        created_files.append(str(json_path.relative_to(workspace)))
+        created_files.append(json_path.relative_to(workspace).as_posix())
 
     if args.with_templates:
         dest_tpl = lemmings_dir / "templates"
@@ -1395,7 +1395,7 @@ def main() -> int:
                     target = dest_tpl / item.name
                     if not target.exists() or args.force:
                         shutil.copy2(item, target)
-                        created_files.append(str(target.relative_to(workspace)))
+                        created_files.append(target.relative_to(workspace).as_posix())
                 break
 
     provider = detect_ci_provider(workspace, args.ci_provider)
@@ -1430,7 +1430,7 @@ def main() -> int:
             scaffolded_files=scaffolded_files,
         )
         report_path.write_text(report_md, encoding="utf-8")
-        cicd_report_rel = str(report_path.relative_to(workspace))
+        cicd_report_rel = report_path.relative_to(workspace).as_posix()
         created_files.append(cicd_report_rel)
 
     print(
