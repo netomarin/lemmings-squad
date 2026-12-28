@@ -19,6 +19,7 @@ execution:
   default_approval_mode: "manual" # manual | auto
 
 qa:
+  cerberus_gate: "auto" # auto | enabled | disabled (integrates Cerberus 3-pillar review when installed)
   install_cmd: "{{INSTALL_CMD}}"
   lint_cmd: "{{LINT_CMD}}"
   typecheck_cmd: "{{TYPECHECK_CMD}}"

@@ -20,6 +20,7 @@
     "default_approval_mode": "manual"
   },
   "qa": {
+    "cerberus_gate": "auto",
     "install_cmd": "{{INSTALL_CMD}}",
     "lint_cmd": "{{LINT_CMD}}",
     "typecheck_cmd": "{{TYPECHECK_CMD}}",

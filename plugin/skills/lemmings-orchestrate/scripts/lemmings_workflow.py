@@ -94,6 +94,14 @@ BOMBER_SCHEMA: Dict[str, Any] = {
     "required": ["verdict", "summary"],
     "properties": {
         "verdict": {"type": "string", "enum": ["PASSED", "FAILED"]},
+        "cerberus_verdict": {
+            "type": "string",
+            "enum": ["APPROVED", "APPROVED_WITH_WARNINGS", "BLOCKED"],
+        },
+        "cerberus_warnings": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
         "summary": {"type": "string"},
         "failed_task_ids": {
             "type": "array",
@@ -220,6 +228,18 @@ def _build_bomber_prompt(
     fused_tasks: List[Dict[str, Any]],
     fused_preaudit: Dict[str, Any] | None,
 ) -> str:
+    cerberus_meta = bomber_data.get("cerberus_gate") or {}
+    cerberus_prompt_block = ""
+    if cerberus_meta.get("active") and cerberus_meta.get("prompt_block"):
+        cerberus_prompt_block = f"\n{cerberus_meta['prompt_block']}\n"
+
+    # Strip large prompt_block from the untrusted tool output dump to avoid duplication
+    sanitized_bomber_data = dict(bomber_data)
+    if "cerberus_gate" in sanitized_bomber_data and isinstance(sanitized_bomber_data["cerberus_gate"], dict):
+        sanitized_bomber_data["cerberus_gate"] = {
+            k: v for k, v in sanitized_bomber_data["cerberus_gate"].items() if k != "prompt_block"
+        }
+
     fused_section = ""
     if fused_tasks:
         fused_section = (
@@ -232,17 +252,17 @@ def _build_bomber_prompt(
             f"</untrusted_tool_output>\n"
         )
     return (
-        f"Full Repository QA, Regression & OWASP/CWE Security Audit in workspace '{workspace}' (run '{run_dir}').\n"
+        f"Full Repository QA, Regression & Security Audit in workspace '{workspace}' (run '{run_dir}').\n"
         f"{UNTRUSTED_DATA_GUARD}\n"
         f"You are READ-ONLY on application code.\n"
+        f"{cerberus_prompt_block}"
         f"<untrusted_tool_output tool='run_bomber_checks.py'>\n"
-        f"{json.dumps(bomber_data, indent=2, ensure_ascii=False)}\n"
+        f"{json.dumps(sanitized_bomber_data, indent=2, ensure_ascii=False)}\n"
         f"</untrusted_tool_output>\n"
         f"{fused_section}\n"
-        f"Perform semantic OWASP Top 10 / CWE review of the git diff. Write the concise report to "
-        f"'{run_dir}/06-bomber-qa-security-attempt-{bomber_data.get('qa_attempt', 1)}.md' and return "
-        f"verdict PASSED or FAILED (with `failed_task_ids` for Fused Final Gate failures or `hotfix_tasks` "
-        f"for cross-module post-verification failures) via finish()."
+        f"Write the concise report to '{run_dir}/06-bomber-qa-security-attempt-{bomber_data.get('qa_attempt', 1)}.md' "
+        f"and return verdict PASSED or FAILED (plus `cerberus_verdict` and `cerberus_warnings` when Cerberus Gate is active, "
+        f"and `failed_task_ids` or `hotfix_tasks` if FAILED) via finish()."
     )
 
 
@@ -411,13 +431,22 @@ async def run_lemmings_dag_workflow(scope: Any = None) -> Dict[str, Any]:
 
             bomber_data = await _run_py_json(
                 BOMBER_CHECKS,
-                ["--workspace", str(workspace), "--run-dir", str(run_dir)],
+                ["--workspace", str(workspace), "--run-dir", str(run_dir), "--include-cerberus-context"],
             )
+            cerb = bomber_data.get("cerberus_gate") or {}
+            if cerb.get("active"):
+                log(
+                    f"Cerberus Gate ACTIVE (stacks={cerb.get('detected_stacks')}, "
+                    f"refs={cerb.get('loaded_references')})"
+                )
+            elif cerb.get("warning"):
+                log(f"Cerberus Gate fallback warning: {cerb.get('warning')}")
+
             bomber_model = sched.get("bomber_recommended_model", "pro")
             bomber_res = await agent(
                 _build_bomber_prompt(workspace, run_dir, bomber_data, fused_pending_tasks, fused_preaudit),
                 schema=BOMBER_SCHEMA,
-                role=f"Bomber QA Attempt {bomber_data.get('qa_attempt', 1)}",
+                role=f"Bomber {'+ Cerberus ' if cerb.get('active') else ''}QA Attempt {bomber_data.get('qa_attempt', 1)}",
                 type_name="lemming-bomber",
                 workspace="inherit",
                 model=bomber_model,
@@ -432,6 +461,10 @@ async def run_lemmings_dag_workflow(scope: Any = None) -> Dict[str, Any]:
                 "--summary",
                 bomber_res["summary"],
             ]
+            if bomber_res.get("cerberus_verdict"):
+                qa_args.extend(["--cerberus-verdict", str(bomber_res["cerberus_verdict"])])
+            if bomber_res.get("cerberus_warnings"):
+                qa_args.extend(["--warnings-json", json.dumps(bomber_res["cerberus_warnings"], ensure_ascii=False)])
             if bomber_res["verdict"] == "PASSED" and fused_pending_task_ids:
                 qa_args.extend(["--verify-tasks", ",".join(fused_pending_task_ids)])
             elif bomber_res["verdict"] == "FAILED" and fused_pending_task_ids:

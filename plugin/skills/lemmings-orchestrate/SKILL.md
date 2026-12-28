@@ -173,7 +173,7 @@ When all tasks are `VERIFIED` (or `can_use_fused_final_gate: true`):
 
 ### Step 10: Dispatch `lemming-bomber` (`06-bomber-qa-security-attempt-<A>.md`)
 1. Call `invoke_subagent` with `TypeName: "lemming-bomber"`, `Workspace: "inherit"`, and `Model: "pro"`.
-2. `lemming-bomber` runs `run_bomber_checks.py` (parallel QA phases + git-diff-scoped SAST), performs semantic OWASP/CWE review (plus `verify_wave.py --skip-tests` ownership/diff audit if Fused Final Gate), writes `06-bomber-qa-security-attempt-<A>.md`, and calls `state_manager.py record-qa` (with `--verify-tasks` if Fused Final Gate).
+2. `lemming-bomber` runs `run_bomber_checks.py --include-cerberus-context` (parallel QA phases + git-diff-scoped SAST + automatic **Cerberus Three-Headed Gate** discovery when installed, with graceful fallback otherwise), audits Security/Performance/Architecture (plus `verify_wave.py --skip-tests` ownership/diff audit if Fused Final Gate), writes `06-bomber-qa-security-attempt-<A>.md`, and calls `state_manager.py record-qa` (with `--verify-tasks`/`--fail-tasks` and `--cerberus-verdict`/`--warnings-json`).
 
 ### Step 11: Evaluate Bomber Verdict & Auto-Healing (`Hotfix Wave`)
 - **`"action": "PROCEED_TO_DEPLOY_OR_FINISH"`:** Proceed to **Stage 6 (Step 12)**.

@@ -51,6 +51,11 @@
     "qa": {
       "type": "object",
       "properties": {
+        "cerberus_gate": {
+          "type": "string",
+          "enum": ["auto", "enabled", "disabled"],
+          "default": "auto"
+        },
         "install_cmd": { "type": ["string", "null"] },
         "lint_cmd": { "type": ["string", "null"] },
         "typecheck_cmd": { "type": ["string", "null"] },

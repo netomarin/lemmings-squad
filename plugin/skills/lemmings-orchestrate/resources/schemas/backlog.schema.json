@@ -67,6 +67,11 @@
           "type": "boolean",
           "default": true
         },
+        "cerberus_gate": {
+          "type": "string",
+          "enum": ["auto", "enabled", "disabled"],
+          "default": "auto"
+        },
         "model_tiering": {
           "type": "object",
           "properties": {
@@ -295,6 +300,14 @@
           "summary": { "type": "string" },
           "fused_verified_tasks": { "type": "array", "items": { "type": "string" } },
           "fused_failed_tasks": { "type": "array", "items": { "type": "string" } },
+          "cerberus_verdict": {
+            "type": "string",
+            "enum": ["APPROVED", "APPROVED_WITH_WARNINGS", "BLOCKED"]
+          },
+          "cerberus_warnings": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
           "timestamp": { "type": "string" }
         },
         "additionalProperties": false

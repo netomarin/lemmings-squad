@@ -1411,17 +1411,29 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
                             fused_failed.append(task["id"])
                 wave["status"] = compute_wave_status(wave.get("tasks", []))
 
-        backlog.setdefault("qa_history", []).append(
-            {
-                "attempt": qa_attempts,
-                "verdict": args.verdict,
-                "report_file": report_rel,
-                "summary": args.summary or "",
-                "fused_verified_tasks": fused_verified,
-                "fused_failed_tasks": fused_failed + fused_halted,
-                "timestamp": now_iso(),
-            }
-        )
+        cerberus_verdict = getattr(args, "cerberus_verdict", None)
+        warnings_raw = getattr(args, "warnings_json", None)
+        cerberus_warnings: List[str] = []
+        if warnings_raw:
+            parsed_w = json.loads(warnings_raw)
+            if isinstance(parsed_w, list):
+                cerberus_warnings = [str(w) for w in parsed_w if str(w).strip()]
+
+        qa_entry: Dict[str, Any] = {
+            "attempt": qa_attempts,
+            "verdict": args.verdict,
+            "report_file": report_rel,
+            "summary": args.summary or "",
+            "fused_verified_tasks": fused_verified,
+            "fused_failed_tasks": fused_failed + fused_halted,
+            "timestamp": now_iso(),
+        }
+        if cerberus_verdict:
+            qa_entry["cerberus_verdict"] = cerberus_verdict
+        if cerberus_warnings:
+            qa_entry["cerberus_warnings"] = cerberus_warnings
+
+        backlog.setdefault("qa_history", []).append(qa_entry)
 
         if args.verdict == "PASSED":
             backlog["status"] = "QA_PASSED"
@@ -1450,6 +1462,8 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
                     "ok": True,
                     "qa_attempt": qa_attempts,
                     "verdict": args.verdict,
+                    "cerberus_verdict": cerberus_verdict,
+                    "cerberus_warnings_count": len(cerberus_warnings),
                     "action": action,
                     "fused_verified_tasks": fused_verified,
                     "fused_failed_tasks": fused_failed,
@@ -1717,6 +1731,8 @@ def render_final_summary_markdown(
     qa_verdict = last_qa.get("verdict", "N/A")
     last_bomber_report = last_qa.get("report_file", "N/A")
     qa_summary = last_qa.get("summary", "Suíte global de QA e segurança executada com sucesso.")
+    cerberus_verdict = last_qa.get("cerberus_verdict")
+    cerberus_warnings = last_qa.get("cerberus_warnings", []) or []
 
     deploy_hist = backlog.get("deploy_history", [])
     last_deploy = deploy_hist[-1] if deploy_hist else {}
@@ -1789,6 +1805,16 @@ def render_final_summary_markdown(
             "",
             f"- **Relatório:** `{last_bomber_report}`",
             f"- **Resumo:** {qa_summary}",
+        ]
+    )
+    if cerberus_verdict:
+        lines.append(f"- **Cerberus Gate:** `{cerberus_verdict}`")
+    if cerberus_warnings:
+        lines.append("- **Alertas não-bloqueantes (Cerberus):**")
+        for w in cerberus_warnings:
+            lines.append(f"  - {w}")
+    lines.extend(
+        [
             "",
             "---",
             "",
@@ -2515,6 +2541,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--fail-tasks",
         default=None,
         help="Comma-separated DEV_DONE Task IDs to atomically transition to FAILED_VALIDATION when a Fused Final Gate fails",
+    )
+    p_qa.add_argument(
+        "--cerberus-verdict",
+        default=None,
+        choices=["APPROVED", "APPROVED_WITH_WARNINGS", "BLOCKED"],
+        help="Optional Cerberus Three-Headed Gate verdict",
+    )
+    p_qa.add_argument(
+        "--warnings-json",
+        default=None,
+        help="Optional JSON list of non-blocking Cerberus warnings to preserve in 08-final-summary.md",
     )
     p_qa.set_defaults(func=cmd_record_qa)
 

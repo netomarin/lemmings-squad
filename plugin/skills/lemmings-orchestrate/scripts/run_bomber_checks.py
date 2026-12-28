@@ -31,6 +31,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _cerberus_bridge  # noqa: E402
 import _git_audit  # noqa: E402
 
 QA_STAGE_ORDER = [
@@ -286,6 +287,8 @@ def execute_bomber_suite(
     run_dir: Path,
     baseline_commit: Optional[str] = None,
     run_ecosystem_sast: bool = False,
+    cerberus_mode: Optional[str] = None,
+    include_cerberus_context: bool = False,
 ) -> Dict[str, Any]:
     backlog_path = run_dir / "03-backlog.json"
     if not backlog_path.exists():
@@ -366,6 +369,14 @@ def execute_bomber_suite(
     attempt_number = int(backlog.get("qa_attempts", 0)) + 1
     total_wall_sec = round(time.monotonic() - wall_start, 2)
 
+    cerberus_gate = _cerberus_bridge.build_cerberus_context(
+        workspace=workspace,
+        touched_files=touched_files,
+        backlog=backlog,
+        mode_override=cerberus_mode,
+        include_prompt_block=include_cerberus_context,
+    )
+
     return {
         "ok": True,
         "run_id": backlog.get("run_id"),
@@ -383,6 +394,7 @@ def execute_bomber_suite(
         "blocking_security_findings_count": len(high_or_critical),
         "ecosystem_scanners_detected": ecosystem_scanners,
         "ecosystem_sast_results": ecosystem_sast_results,
+        "cerberus_gate": cerberus_gate,
     }
 
 
@@ -400,6 +412,17 @@ def main() -> int:
         action="store_true",
         help="Run available offline local SAST tools (bandit, gitleaks) safely via argv (shell=False)",
     )
+    parser.add_argument(
+        "--cerberus-gate",
+        default=None,
+        choices=["auto", "enabled", "disabled"],
+        help="Override Cerberus Three-Headed Gate mode (auto | enabled | disabled)",
+    )
+    parser.add_argument(
+        "--include-cerberus-context",
+        action="store_true",
+        help="Include inlined Cerberus reference checklists in `cerberus_gate.prompt_block`",
+    )
     args = parser.parse_args()
     try:
         report = execute_bomber_suite(
@@ -407,6 +430,8 @@ def main() -> int:
             run_dir=Path(args.run_dir).resolve(),
             baseline_commit=args.baseline_commit,
             run_ecosystem_sast=args.run_ecosystem_sast,
+            cerberus_mode=args.cerberus_gate,
+            include_cerberus_context=args.include_cerberus_context,
         )
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
