@@ -300,9 +300,20 @@ class TestVerifyWave(unittest.TestCase):
         self.assertEqual(report2["ownership_violations"], [])
         self.assertTrue(report2["all_deterministic_checks_passed"])
 
-    def test_parallel_verification_execution(self) -> None:
-        import time
-
+    def test_parallel_verification_execution_deterministic_overlap(self) -> None:
+        # Deterministic proof of parallel execution without tight wall-clock thresholds:
+        # Each command records its (start, end) monotonic interval; concurrency holds iff max(starts) < min(ends).
+        log_file = self.workspace / "intervals.jsonl"
+        helper_script = self.workspace / "record_interval.py"
+        helper_script.write_text(
+            "import json, sys, time\n"
+            "s = time.monotonic()\n"
+            "time.sleep(0.25)\n"
+            "e = time.monotonic()\n"
+            "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps([sys.argv[2], s, e]) + '\\n')\n",
+            encoding="utf-8",
+        )
         backlog = {
             "run_id": self.run_id,
             "step": "03-backlog",
@@ -325,12 +336,12 @@ class TestVerifyWave(unittest.TestCase):
                         {
                             "id": f"TASK-0{i}",
                             "title": f"Task {i}",
-                            "description": "Parallel sleep test",
+                            "description": "Parallel interval overlap test",
                             "depends_on": [],
                             "target_files": [f"src/m{i}.py"],
                             "test_files": [],
                             "acceptance_criteria": ["Passes"],
-                            "verification_cmd": "python3 -c 'import time; time.sleep(0.35)'",
+                            "verification_cmd": f"python3 record_interval.py intervals.jsonl TASK-0{i}",
                             "status": "DEV_DONE",
                             "attempts": 0,
                         }
@@ -345,7 +356,6 @@ class TestVerifyWave(unittest.TestCase):
         for i in (1, 2, 3):
             (src_dir / f"m{i}.py").write_text(f"X = {i}\n", encoding="utf-8")
 
-        t0 = time.monotonic()
         res = subprocess.run(
             [
                 sys.executable,
@@ -361,12 +371,90 @@ class TestVerifyWave(unittest.TestCase):
             text=True,
             check=False,
         )
-        elapsed = time.monotonic() - t0
         self.assertEqual(res.returncode, 0, res.stderr)
         report = json.loads(res.stdout)
         self.assertTrue(report["all_deterministic_checks_passed"])
-        # 3 x 0.35s sequentially would be >= 1.05s; parallel should finish well under 0.95s
-        self.assertLess(elapsed, 0.95, f"Expected parallel execution, took {elapsed:.2f}s")
+
+        intervals = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(intervals), 3)
+        starts = [row[1] for row in intervals]
+        ends = [row[2] for row in intervals]
+        self.assertLess(max(starts), min(ends), f"Tasks did not overlap concurrently: {intervals}")
+
+    def test_legacy_v02_repository_head_commit_fallback_and_corrupt_status_warning(self) -> None:
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.workspace, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=self.workspace, check=True)
+        subprocess.run(["git", "config", "user.name", "Dev"], cwd=self.workspace, check=True)
+        src_dir = self.workspace / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "mod.py").write_text("X = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.workspace, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "v02 base"], cwd=self.workspace, check=True, capture_output=True)
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.workspace, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        # Legacy v0.2 status format (head_commit nested under git_metadata.repository)
+        (self.run_dir / "00-run-status.json").write_text(
+            json.dumps({"run_id": self.run_id, "git_metadata": {"repository": {"head_commit": head_sha}}}),
+            encoding="utf-8",
+        )
+        backlog = {
+            "run_id": self.run_id,
+            "step": "03-backlog",
+            "spec_path": "docs/specs/v02.md",
+            "plan_path": f".lemmings/runs/{self.run_id}/02-implementation-plan.md",
+            "status": "IN_PROGRESS",
+            "config": {
+                "max_task_retries": 3,
+                "max_qa_retries": 2,
+                "qa_commands": {},
+                "deploy": {"enabled": False, "environment": "none"},
+            },
+            "waves": [
+                {
+                    "wave_number": 1,
+                    "title": "Wave 1",
+                    "isolation_mode": "inherit",
+                    "status": "DEV_DONE",
+                    "tasks": [
+                        {
+                            "id": "TASK-01",
+                            "title": "Mod",
+                            "description": "Mod",
+                            "depends_on": [],
+                            "target_files": ["src/mod.py"],
+                            "test_files": [],
+                            "acceptance_criteria": ["ok"],
+                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "status": "DEV_DONE",
+                            "attempts": 0,
+                        }
+                    ],
+                }
+            ],
+        }
+        (self.run_dir / "03-backlog.json").write_text(json.dumps(backlog, indent=2), encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, str(VERIFY_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--wave", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        report = json.loads(res.stdout)
+        self.assertEqual(report["baseline_commit"], head_sha)
+        self.assertEqual(report["baseline_warnings"], [])
+
+        # Corrupt 00-run-status.json surfaces explicit warning instead of failing silently
+        (self.run_dir / "00-run-status.json").write_text("{corrupt json", encoding="utf-8")
+        res2 = subprocess.run(
+            [sys.executable, str(VERIFY_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--wave", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        report2 = json.loads(res2.stdout)
+        self.assertTrue(len(report2["baseline_warnings"]) >= 1)
 
 
 if __name__ == "__main__":

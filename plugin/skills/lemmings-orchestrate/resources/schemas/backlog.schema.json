@@ -136,6 +136,13 @@
           "file_collision_detected": {
             "type": "boolean"
           },
+          "baseline_commit": {
+            "type": ["string", "null"]
+          },
+          "baseline_dirty_files": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
           "status": {
             "type": "string",
             "enum": [
@@ -241,8 +248,10 @@
                       },
                       "feedback": { "type": "string" },
                       "report_file": { "type": "string" },
-                      "timestamp": { "type": "string" }
-                    }
+                      "timestamp": { "type": "string" },
+                      "details": { "type": ["object", "null"] }
+                    },
+                    "additionalProperties": false
                   }
                 }
               },
@@ -252,6 +261,63 @@
         },
         "additionalProperties": false
       }
+    },
+    "baseline_commit": {
+      "type": ["string", "null"]
+    },
+    "auto_repartitioned_collisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["original_wave", "deferred_task_id", "colliding_files", "collided_with"],
+        "properties": {
+          "original_wave": { "type": "integer", "minimum": 1 },
+          "deferred_task_id": { "type": "string" },
+          "colliding_files": { "type": "array", "items": { "type": "string" } },
+          "collided_with": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    },
+    "qa_attempts": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "qa_history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["attempt", "verdict", "report_file", "summary", "timestamp"],
+        "properties": {
+          "attempt": { "type": "integer", "minimum": 1 },
+          "verdict": { "type": "string", "enum": ["PASSED", "FAILED"] },
+          "report_file": { "type": "string" },
+          "summary": { "type": "string" },
+          "fused_verified_tasks": { "type": "array", "items": { "type": "string" } },
+          "fused_failed_tasks": { "type": "array", "items": { "type": "string" } },
+          "timestamp": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "deploy_history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["environment", "verdict", "report_file", "summary", "timestamp"],
+        "properties": {
+          "environment": { "type": "string" },
+          "verdict": { "type": "string", "enum": ["DEPLOYED", "SKIPPED", "FAILED"] },
+          "report_file": { "type": "string" },
+          "summary": { "type": "string" },
+          "short_circuited": { "type": "boolean" },
+          "timestamp": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "final_summary_file": {
+      "type": ["string", "null"]
     }
   },
   "additionalProperties": false

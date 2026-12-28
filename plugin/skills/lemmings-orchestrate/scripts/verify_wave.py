@@ -7,10 +7,11 @@ zero-trust static & dynamic checks on tasks in `03-backlog.json`:
   1. Verifies existence and non-emptiness of all `target_files` and `test_files`.
   2. Enforces Strict File Ownership via real `git diff` / `git status` against
      the run/wave baseline (flagging out-of-scope edits outside `.lemmings/`).
-  3. Scans ONLY git-diff added lines (or full file for new/untracked/non-git files)
-     for incomplete code / anti-patterns (TODO, FIXME, HACK, NotImplementedError,
-     comment/explicit placeholder stubs) — avoiding false positives on legacy TODOs
-     and UI attributes such as `<input placeholder="..." />`.
+  3. Uses batched git-diff scanning (`_git_audit.py`) to inspect ONLY added lines
+     (or full file for new/untracked/non-git files) for incomplete code / anti-patterns
+     (TODO, FIXME, HACK, NotImplementedError, comment/explicit placeholder stubs) —
+     avoiding false positives on legacy TODOs and UI attributes such as
+     `<input placeholder="..." />`.
   4. Executes each task's `verification_cmd` in parallel via ThreadPoolExecutor
      and captures exit code, duration, and output tail.
 """
@@ -27,6 +28,9 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _git_audit  # noqa: E402
+
 ANTI_PATTERN_REGEXES = [
     ("TODO_MARKER", re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")),
     (
@@ -41,109 +45,6 @@ ANTI_PATTERN_REGEXES = [
         ),
     ),
 ]
-
-HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-
-
-def _run_git(workspace: Path, args: List[str], timeout_sec: int = 15) -> Tuple[int, str]:
-    try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        return proc.returncode, proc.stdout
-    except Exception:
-        return 1, ""
-
-
-def is_git_repo(workspace: Path) -> bool:
-    rc, out = _run_git(workspace, ["rev-parse", "--is-inside-work-tree"])
-    return rc == 0 and out.strip().lower() == "true"
-
-
-def has_git_head(workspace: Path) -> bool:
-    rc, _ = _run_git(workspace, ["rev-parse", "--verify", "HEAD"])
-    return rc == 0
-
-
-def is_git_tracked(workspace: Path, rel_path: str) -> bool:
-    rc, _ = _run_git(workspace, ["ls-files", "--error-unmatch", "--", rel_path])
-    return rc == 0
-
-
-def get_git_added_lines(
-    workspace: Path, rel_path: str, baseline_commit: Optional[str] = None
-) -> Optional[List[Tuple[int, str]]]:
-    """
-    Return [(line_number, line_content)] for added lines in `rel_path` relative to
-    `baseline_commit` (or HEAD). Returns None when full-file scanning should be used
-    (non-git workspace, untracked file, or repo with no commits).
-    """
-    if not is_git_repo(workspace) or not is_git_tracked(workspace, rel_path):
-        return None
-
-    ref = baseline_commit if baseline_commit else ("HEAD" if has_git_head(workspace) else None)
-    if not ref:
-        return None
-
-    rc, diff_out = _run_git(workspace, ["diff", "--unified=0", ref, "--", rel_path])
-    if rc != 0:
-        return None
-
-    added: List[Tuple[int, str]] = []
-    cur_line = 0
-    for raw in diff_out.splitlines():
-        if raw.startswith("+++") or raw.startswith("---"):
-            continue
-        m = HUNK_HEADER_RE.match(raw)
-        if m:
-            cur_line = int(m.group(1))
-            continue
-        if raw.startswith("+"):
-            added.append((cur_line, raw[1:]))
-            cur_line += 1
-    return added
-
-
-def get_git_changed_files(
-    workspace: Path, baseline_commit: Optional[str] = None
-) -> Tuple[bool, Set[str]]:
-    """
-    Return (git_available, changed_rel_paths) covering modified tracked files
-    (vs baseline_commit or HEAD) plus untracked non-ignored files.
-    """
-    if not is_git_repo(workspace):
-        return False, set()
-
-    changed: Set[str] = set()
-    ref = baseline_commit if baseline_commit else ("HEAD" if has_git_head(workspace) else None)
-    if ref:
-        rc, out = _run_git(workspace, ["diff", "--name-only", ref])
-        if rc == 0:
-            for line in out.splitlines():
-                norm = line.strip().replace("\\", "/")
-                if norm:
-                    changed.add(norm)
-    else:
-        rc, out = _run_git(workspace, ["diff", "--cached", "--name-only"])
-        if rc == 0:
-            for line in out.splitlines():
-                norm = line.strip().replace("\\", "/")
-                if norm:
-                    changed.add(norm)
-
-    rc_u, out_u = _run_git(workspace, ["ls-files", "--others", "--exclude-standard"])
-    if rc_u == 0:
-        for line in out_u.splitlines():
-            norm = line.strip().replace("\\", "/")
-            if norm:
-                changed.add(norm)
-
-    return True, changed
 
 
 def scan_lines_for_antipatterns(lines: List[Tuple[int, str]]) -> List[Dict[str, Any]]:
@@ -161,14 +62,15 @@ def scan_lines_for_antipatterns(lines: List[Tuple[int, str]]) -> List[Dict[str, 
     return findings
 
 
-def scan_file_for_antipatterns(
-    workspace: Path, rel_path: str, baseline_commit: Optional[str] = None
+def scan_file_with_precomputed_diff(
+    workspace: Path,
+    rel_path: str,
+    diff_lines: Optional[List[Tuple[int, str]]],
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """
-    Scan added diff lines when inside git and file is tracked; otherwise scan full file.
+    Scan pre-fetched added diff lines when file is tracked in git; otherwise scan full file.
     Returns (scan_mode, findings) where scan_mode is 'git_diff' or 'full_file'.
     """
-    diff_lines = get_git_added_lines(workspace, rel_path, baseline_commit=baseline_commit)
     if diff_lines is not None:
         return "git_diff", scan_lines_for_antipatterns(diff_lines)
 
@@ -214,36 +116,6 @@ def run_verification_command(cmd: str, cwd: Path, timeout_sec: int = 120) -> Dic
         }
 
 
-def _resolve_baseline_and_dirty(
-    run_dir: Path, backlog: Dict[str, Any], target_wave: Optional[Dict[str, Any]], explicit_baseline: Optional[str]
-) -> Tuple[Optional[str], Set[str]]:
-    baseline = explicit_baseline
-    preexisting_dirty: Set[str] = set()
-
-    if target_wave:
-        if not baseline:
-            baseline = target_wave.get("baseline_commit")
-        for f in target_wave.get("baseline_dirty_files", []) or []:
-            preexisting_dirty.add(str(f).replace("\\", "/"))
-
-    status_path = run_dir / "00-run-status.json"
-    if status_path.exists():
-        try:
-            st = json.loads(status_path.read_text(encoding="utf-8"))
-            git_meta = st.get("git_metadata", {}) or {}
-            if not baseline:
-                baseline = git_meta.get("baseline_commit") or git_meta.get("head_commit")
-            for f in git_meta.get("baseline_dirty_files", []) or []:
-                preexisting_dirty.add(str(f).replace("\\", "/"))
-        except Exception:
-            pass
-
-    if not baseline:
-        baseline = backlog.get("baseline_commit")
-
-    return baseline, preexisting_dirty
-
-
 def audit_wave(
     workspace: Path,
     run_dir: Path,
@@ -281,20 +153,25 @@ def audit_wave(
     else:
         raise ValueError("Either --wave or --task-ids must be provided.")
 
-    resolved_baseline, baseline_dirty_files = _resolve_baseline_and_dirty(
-        run_dir, backlog, target_wave, baseline_commit
+    resolved_baseline, baseline_dirty_files, baseline_warnings = _git_audit.resolve_baseline_and_dirty(
+        run_dir, backlog, target_wave=target_wave, explicit_baseline=baseline_commit
     )
 
+    # Resolve git context ONCE for the entire audit (eliminates N+1 git subprocesses)
+    git_available = _git_audit.is_git_repo(workspace)
+    resolved_ref = _git_audit.resolve_git_ref(workspace, resolved_baseline) if git_available else None
+
     # Strict File Ownership verification against git working tree / diff
-    git_available, git_changed_files = get_git_changed_files(workspace, baseline_commit=resolved_baseline)
+    _, git_changed_files = _git_audit.get_git_changed_files(
+        workspace,
+        baseline_commit=resolved_baseline,
+        git_available=git_available,
+        resolved_ref=resolved_ref,
+    )
     allowed_run_files: Set[str] = set()
     for w in backlog.get("waves", []):
         for t in w.get("tasks", []):
-            # Allow files from audited tasks, already verified tasks, or active concurrent tasks in this run
-            if (
-                t in tasks_to_audit
-                or t.get("status") in ("VERIFIED", "DEV_DONE", "IN_PROGRESS")
-            ):
+            if t in tasks_to_audit or t.get("status") in ("VERIFIED", "DEV_DONE", "IN_PROGRESS"):
                 for f in t.get("target_files", []) + t.get("test_files", []):
                     allowed_run_files.add(str(f).replace("\\", "/"))
 
@@ -307,6 +184,23 @@ def audit_wave(
                 continue
             if fpath not in allowed_run_files:
                 ownership_violations.append(fpath)
+
+    # Pre-fetch git diff added lines across ALL existing target_files in a single batched git call
+    all_target_files_existing: List[str] = []
+    for task in tasks_to_audit:
+        for rel_path in task.get("target_files", []):
+            norm_p = str(rel_path).replace("\\", "/")
+            abs_p = (workspace / norm_p).resolve()
+            if abs_p.exists() and abs_p.is_file() and norm_p not in all_target_files_existing:
+                all_target_files_existing.append(norm_p)
+
+    batched_diffs = _git_audit.batch_get_git_added_lines(
+        workspace,
+        all_target_files_existing,
+        baseline_commit=resolved_baseline,
+        git_available=git_available,
+        resolved_ref=resolved_ref,
+    )
 
     # Run verification commands in parallel across tasks
     test_results_by_task: Dict[str, Optional[Dict[str, Any]]] = {}
@@ -347,10 +241,11 @@ def audit_wave(
                 empty_files.append(rel_path)
 
         for rel_path in target_files:
-            abs_p = (workspace / rel_path).resolve()
+            norm_p = str(rel_path).replace("\\", "/")
+            abs_p = (workspace / norm_p).resolve()
             if abs_p.exists() and abs_p.is_file():
-                mode, hits = scan_file_for_antipatterns(
-                    workspace, rel_path, baseline_commit=resolved_baseline
+                mode, hits = scan_file_with_precomputed_diff(
+                    workspace, norm_p, batched_diffs.get(norm_p)
                 )
                 scan_modes[rel_path] = mode
                 if hits:
@@ -396,6 +291,7 @@ def audit_wave(
         "audited_task_ids": [t.get("id") for t in tasks_to_audit],
         "git_checked": git_available,
         "baseline_commit": resolved_baseline,
+        "baseline_warnings": baseline_warnings,
         "ownership_violations": ownership_violations,
         "parallel_tests_executed": run_tests,
         "all_deterministic_checks_passed": all_deterministic_checks_passed,

@@ -156,13 +156,19 @@ def _partition_wave_collisions(waves: List[Dict[str, Any]]) -> Tuple[List[Dict[s
                 }
                 overlapping = sorted(t_files & set(used_files.keys()))
                 if overlapping and batch:
+                    collided_with = sorted({used_files[f] for f in overlapping})
+                    deps = list(task.get("depends_on", []) or [])
+                    for cid in collided_with:
+                        if cid and cid != t_id and cid not in deps:
+                            deps.append(cid)
+                    task["depends_on"] = deps
                     deferred.append(task)
                     collision_log.append(
                         {
                             "original_wave": orig_num,
                             "deferred_task_id": t_id,
                             "colliding_files": overlapping,
-                            "collided_with": sorted({used_files[f] for f in overlapping}),
+                            "collided_with": collided_with,
                         }
                     )
                 else:
@@ -1339,11 +1345,15 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
     backlog_path = run_dir / "03-backlog.json"
     verify_tasks_raw = getattr(args, "verify_tasks", None) or ""
     verify_task_ids = [t.strip() for t in verify_tasks_raw.split(",") if t.strip()]
+    fail_tasks_raw = getattr(args, "fail_tasks", None) or ""
+    fail_task_ids = [t.strip() for t in fail_tasks_raw.split(",") if t.strip()]
 
     with file_lock(run_dir):
         backlog = read_json(backlog_path)
         run_id = backlog.get("run_id", run_dir.name)
-        max_qa_retries = int(backlog.get("config", {}).get("max_qa_retries", 2))
+        cfg = backlog.get("config", {}) or {}
+        max_qa_retries = int(cfg.get("max_qa_retries", 2))
+        max_task_retries = int(cfg.get("max_task_retries", 3))
         qa_attempts = int(backlog.get("qa_attempts", 0)) + 1
         backlog["qa_attempts"] = qa_attempts
 
@@ -1374,6 +1384,33 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
                         fused_verified.append(task["id"])
                 wave["status"] = compute_wave_status(wave.get("tasks", []))
 
+        # Fused Final Gate failure path: release DEV_DONE tasks back to FAILED_VALIDATION (or HALTED)
+        # so next-ready-tasks never deadlocks on locked_files when retrying or hotfixing!
+        fused_failed: List[str] = []
+        fused_halted: List[str] = []
+        if args.verdict == "FAILED" and fail_task_ids:
+            wanted_fail = set(fail_task_ids)
+            for wave in backlog.get("waves", []):
+                for task in wave.get("tasks", []):
+                    if task.get("id") in wanted_fail and task.get("status") != "VERIFIED":
+                        task["attempts"] = int(task.get("attempts", 0)) + 1
+                        task.setdefault("inspector_history", []).append(
+                            {
+                                "attempt": task["attempts"],
+                                "verdict": "FAILED_VALIDATION",
+                                "feedback": args.summary or "Failed Fused Final Gate (Inspector + Bomber).",
+                                "report_file": report_rel,
+                                "timestamp": now_iso(),
+                            }
+                        )
+                        if task["attempts"] >= max_task_retries:
+                            task["status"] = "HALTED"
+                            fused_halted.append(task["id"])
+                        else:
+                            task["status"] = "FAILED_VALIDATION"
+                            fused_failed.append(task["id"])
+                wave["status"] = compute_wave_status(wave.get("tasks", []))
+
         backlog.setdefault("qa_history", []).append(
             {
                 "attempt": qa_attempts,
@@ -1381,6 +1418,7 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
                 "report_file": report_rel,
                 "summary": args.summary or "",
                 "fused_verified_tasks": fused_verified,
+                "fused_failed_tasks": fused_failed + fused_halted,
                 "timestamp": now_iso(),
             }
         )
@@ -1390,10 +1428,14 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
             action = "PROCEED_TO_DEPLOY_OR_FINISH"
             step_label = "06_QA_SECURITY_PASSED"
         else:
-            if qa_attempts > max_qa_retries:
+            if qa_attempts > max_qa_retries or fused_halted:
                 backlog["status"] = "HALTED"
                 action = "CIRCUIT_BREAKER"
                 step_label = "06_QA_CIRCUIT_BREAKER"
+            elif fused_failed:
+                backlog["status"] = "IN_PROGRESS"
+                action = "RETRY_FAILED_TASKS"
+                step_label = f"06_FUSED_GATE_FAILED_ATTEMPT_{qa_attempts}_RETRY_TASKS"
             else:
                 backlog["status"] = "IN_PROGRESS"
                 action = "CREATE_HOTFIX_WAVE"
@@ -1410,6 +1452,8 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
                     "verdict": args.verdict,
                     "action": action,
                     "fused_verified_tasks": fused_verified,
+                    "fused_failed_tasks": fused_failed,
+                    "fused_halted_tasks": fused_halted,
                     "report_file": report_rel,
                     "backlog_status": backlog["status"],
                 },
@@ -2466,6 +2510,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify-tasks",
         default=None,
         help="Comma-separated DEV_DONE Task IDs to atomically mark VERIFIED in a Fused Final Gate",
+    )
+    p_qa.add_argument(
+        "--fail-tasks",
+        default=None,
+        help="Comma-separated DEV_DONE Task IDs to atomically transition to FAILED_VALIDATION when a Fused Final Gate fails",
     )
     p_qa.set_defaults(func=cmd_record_qa)
 

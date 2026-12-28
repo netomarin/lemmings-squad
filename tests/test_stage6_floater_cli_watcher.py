@@ -379,10 +379,45 @@ class TestStage6FloaterCliAndWatcher(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue(pf_ready["ready"])
 
-    def test_lemmings_workflow_script_compiles_with_top_level_await(self) -> None:
+    def test_lemmings_workflow_script_compiles_and_hardens_run_id_and_delimiters(self) -> None:
         source = WORKFLOW_SCRIPT.read_text(encoding="utf-8")
         compiled = compile(source, str(WORKFLOW_SCRIPT), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
         self.assertIsNotNone(compiled)
+        # SEC-02 / SEC-03 / PERF-01 structural checks on lemmings_workflow.py
+        self.assertIn("validate_run_dir", source)
+        self.assertIn("is_relative_to", source)
+        self.assertIn("with_budget", source)
+        self.assertIn("asyncio.to_thread", source)
+        self.assertIn("<untrusted_tool_output", source)
+        self.assertIn("--fail-tasks", source)
+
+        # Verify validate_run_dir directly rejects path traversal (SEC-02)
+        tree = ast.parse(source, mode="exec")
+        # Execute only top-level imports, constants, and def validate_run_dir in an isolated namespace
+        safe_nodes = [
+            node
+            for node in tree.body
+            if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
+            or (isinstance(node, ast.FunctionDef) and node.name == "validate_run_dir")
+        ]
+        # Exclude the bottom workflow execution assignments (`max_agents_budget`, etc.)
+        helper_nodes = [
+            node
+            for node in safe_nodes
+            if not (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id in ("max_agents_budget", "max_seconds_budget") for t in node.targets)
+            )
+        ]
+        ns: dict = {"__file__": str(WORKFLOW_SCRIPT)}
+        exec(compile(ast.Module(body=helper_nodes, type_ignores=[]), str(WORKFLOW_SCRIPT), "exec"), ns)
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            ok_dir = ns["validate_run_dir"](ws, "20261228-valid_run")
+            self.assertEqual(ok_dir, (ws / ".lemmings" / "runs" / "20261228-valid_run").resolve())
+            for bad_id in ("../escape", "a/b", "..", "", "run;id"):
+                with self.assertRaises(ValueError):
+                    ns["validate_run_dir"](ws, bad_id)
 
 
 if __name__ == "__main__":

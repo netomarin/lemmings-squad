@@ -9,11 +9,11 @@ gate in `fast_track` / single-wave runs) to execute:
        - Phase 1 (serial): `install`
        - Phase 2 (parallel): `lint`, `typecheck`, `unit_test`, `security_scan`
        - Phase 3 (parallel): `build`, `integration_test`
-  2. Git-diff-scoped static security & vulnerability scan (SAST / OWASP Top 10 / CWE)
+  2. Batched git-diff-scoped static security & vulnerability scan (SAST / OWASP / CWE)
      across all files created or modified by the run (falling back to full file for
      untracked/non-git files), avoiding false positives such as JS `RegExp.exec()`.
-  3. Detection (and optional execution via `--run-ecosystem-sast`) of real local
-     ecosystem scanners (`semgrep`, `gitleaks`, `bandit`, `pip-audit`, `npm audit`).
+  3. Safe (`shell=False`) detection and optional execution (`--run-ecosystem-sast`) of
+     local ecosystem scanners (`semgrep`, `gitleaks`, `bandit`, `npm audit`).
 """
 
 from __future__ import annotations
@@ -23,11 +23,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _git_audit  # noqa: E402
 
 QA_STAGE_ORDER = [
     ("install", "Install / Setup"),
@@ -92,58 +96,6 @@ SECURITY_PATTERNS = [
     ),
 ]
 
-HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-
-
-def _run_git(workspace: Path, args: List[str], timeout_sec: int = 15) -> Tuple[int, str]:
-    try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        return proc.returncode, proc.stdout
-    except Exception:
-        return 1, ""
-
-
-def _get_added_lines_if_git(
-    workspace: Path, rel_path: str, baseline_commit: Optional[str] = None
-) -> Optional[List[Tuple[int, str]]]:
-    rc_repo, out_repo = _run_git(workspace, ["rev-parse", "--is-inside-work-tree"])
-    if rc_repo != 0 or out_repo.strip().lower() != "true":
-        return None
-    rc_tr, _ = _run_git(workspace, ["ls-files", "--error-unmatch", "--", rel_path])
-    if rc_tr != 0:
-        return None
-    ref = baseline_commit
-    if not ref:
-        rc_head, _ = _run_git(workspace, ["rev-parse", "--verify", "HEAD"])
-        if rc_head != 0:
-            return None
-        ref = "HEAD"
-
-    rc_diff, diff_out = _run_git(workspace, ["diff", "--unified=0", ref, "--", rel_path])
-    if rc_diff != 0:
-        return None
-
-    added: List[Tuple[int, str]] = []
-    cur_line = 0
-    for raw in diff_out.splitlines():
-        if raw.startswith("+++") or raw.startswith("---"):
-            continue
-        m = HUNK_HEADER_RE.match(raw)
-        if m:
-            cur_line = int(m.group(1))
-            continue
-        if raw.startswith("+"):
-            added.append((cur_line, raw[1:]))
-            cur_line += 1
-    return added
-
 
 def run_shell_step(key: str, label: str, cmd: str, cwd: Path, timeout_sec: int = 300) -> Dict[str, Any]:
     start = time.monotonic()
@@ -181,40 +133,89 @@ def run_shell_step(key: str, label: str, cmd: str, cwd: Path, timeout_sec: int =
         }
 
 
-def detect_ecosystem_scanners(workspace: Path, touched_files: Set[str]) -> List[Dict[str, str]]:
-    """Detect available local ecosystem SAST / secret / dependency scanners."""
-    detected: List[Dict[str, str]] = []
-    has_py = any(f.endswith(".py") for f in touched_files)
+def run_argv_step(key: str, label: str, argv: List[str], cwd: Path, timeout_sec: int = 300) -> Dict[str, Any]:
+    """Execute a command safely without a shell (`shell=False`) to prevent OS command injection."""
+    display_cmd = " ".join(shlex.quote(a) for a in argv)
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        elapsed = round(time.monotonic() - start, 2)
+        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return {
+            "stage": key,
+            "label": label,
+            "command": display_cmd,
+            "exit_code": proc.returncode,
+            "passed": proc.returncode == 0,
+            "duration_sec": elapsed,
+            "output_tail": combined.strip()[-3000:],
+        }
+    except subprocess.TimeoutExpired:
+        elapsed = round(time.monotonic() - start, 2)
+        return {
+            "stage": key,
+            "label": label,
+            "command": display_cmd,
+            "exit_code": -1,
+            "passed": False,
+            "duration_sec": elapsed,
+            "output_tail": f"Command timed out after {timeout_sec}s: {display_cmd}",
+        }
+
+
+def detect_ecosystem_scanners(workspace: Path, touched_files: Set[str]) -> List[Dict[str, Any]]:
+    """
+    Detect available local ecosystem SAST / secret / dependency scanners.
+    Every scanner provides an explicit `argv` list for safe `shell=False` execution
+    and a shell-escaped `command` string for display.
+    """
+    detected: List[Dict[str, Any]] = []
+    py_files = sorted(f for f in touched_files if f.endswith(".py") and (workspace / f).is_file())
     if shutil.which("gitleaks"):
+        argv = ["gitleaks", "detect", "--no-git", "--source", ".", "--redact"]
         detected.append(
             {
                 "tool": "gitleaks",
-                "command": "gitleaks detect --no-git --source . --redact",
+                "argv": argv,
+                "command": " ".join(shlex.quote(a) for a in argv),
                 "scope": "secrets",
             }
         )
     if shutil.which("semgrep"):
+        argv = ["semgrep", "scan", "--config", "auto", "--error", "--quiet"]
         detected.append(
             {
                 "tool": "semgrep",
-                "command": "semgrep scan --config auto --error --quiet",
+                "argv": argv,
+                "command": " ".join(shlex.quote(a) for a in argv),
                 "scope": "sast",
             }
         )
-    if has_py and shutil.which("bandit"):
-        py_targets = " ".join(sorted(f for f in touched_files if f.endswith(".py")))
+    if py_files and shutil.which("bandit"):
+        argv = ["bandit", "-ll", "-q", "--", *py_files]
         detected.append(
             {
                 "tool": "bandit",
-                "command": f"bandit -ll -q {py_targets}",
+                "argv": argv,
+                "command": " ".join(shlex.quote(a) for a in argv),
                 "scope": "python-sast",
             }
         )
     if (workspace / "package-lock.json").exists() and shutil.which("npm"):
+        argv = ["npm", "audit", "--audit-level=high"]
         detected.append(
             {
                 "tool": "npm-audit",
-                "command": "npm audit --audit-level=high",
+                "argv": argv,
+                "command": " ".join(shlex.quote(a) for a in argv),
                 "scope": "js-dependencies",
             }
         )
@@ -222,16 +223,30 @@ def detect_ecosystem_scanners(workspace: Path, touched_files: Set[str]) -> List[
 
 
 def scan_files_for_vulnerabilities(
-    workspace: Path, rel_files: Set[str], baseline_commit: Optional[str] = None
+    workspace: Path,
+    rel_files: Set[str],
+    baseline_commit: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     findings: List[Dict[str, Any]] = []
     scan_modes: Dict[str, str] = {}
-    for rel_path in sorted(rel_files):
-        abs_path = (workspace / rel_path).resolve()
-        if not abs_path.exists() or not abs_path.is_file():
-            continue
+    sorted_files = sorted(str(f).replace("\\", "/") for f in rel_files)
 
-        diff_lines = _get_added_lines_if_git(workspace, rel_path, baseline_commit=baseline_commit)
+    existing_files = [
+        f for f in sorted_files if (workspace / f).resolve().exists() and (workspace / f).resolve().is_file()
+    ]
+    git_available = _git_audit.is_git_repo(workspace)
+    resolved_ref = _git_audit.resolve_git_ref(workspace, baseline_commit) if git_available else None
+    batched_diffs = _git_audit.batch_get_git_added_lines(
+        workspace,
+        existing_files,
+        baseline_commit=baseline_commit,
+        git_available=git_available,
+        resolved_ref=resolved_ref,
+    )
+
+    for rel_path in existing_files:
+        abs_path = (workspace / rel_path).resolve()
+        diff_lines = batched_diffs.get(rel_path)
         if diff_lines is not None:
             scan_modes[rel_path] = "git_diff"
             numbered_lines = diff_lines
@@ -245,7 +260,12 @@ def scan_files_for_vulnerabilities(
 
         for line_num, line in numbered_lines:
             stripped = line.strip()
-            if stripped.startswith("#") or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+            if (
+                stripped.startswith("#")
+                or stripped.startswith("//")
+                or stripped.startswith("/*")
+                or stripped.startswith("*")
+            ):
                 continue
             for rule_id, severity, regex in SECURITY_PATTERNS:
                 if regex.search(line):
@@ -261,20 +281,6 @@ def scan_files_for_vulnerabilities(
     return findings, scan_modes
 
 
-def _resolve_run_baseline(run_dir: Path, backlog: Dict[str, Any], explicit_baseline: Optional[str]) -> Optional[str]:
-    if explicit_baseline:
-        return explicit_baseline
-    status_path = run_dir / "00-run-status.json"
-    if status_path.exists():
-        try:
-            st = json.loads(status_path.read_text(encoding="utf-8"))
-            git_meta = st.get("git_metadata", {}) or {}
-            return git_meta.get("baseline_commit") or git_meta.get("head_commit")
-        except Exception:
-            pass
-    return backlog.get("baseline_commit")
-
-
 def execute_bomber_suite(
     workspace: Path,
     run_dir: Path,
@@ -287,7 +293,9 @@ def execute_bomber_suite(
 
     backlog = json.loads(backlog_path.read_text(encoding="utf-8"))
     qa_commands = backlog.get("config", {}).get("qa_commands", {}) or {}
-    resolved_baseline = _resolve_run_baseline(run_dir, backlog, baseline_commit)
+    resolved_baseline, _, baseline_warnings = _git_audit.resolve_baseline_and_dirty(
+        run_dir, backlog, target_wave=None, explicit_baseline=baseline_commit
+    )
 
     results_by_stage: Dict[str, Dict[str, Any]] = {}
     all_commands_passed = True
@@ -339,7 +347,12 @@ def execute_bomber_suite(
     if run_ecosystem_sast and not qa_commands.get("security_scan") and ecosystem_scanners:
         offline_scanners = [s for s in ecosystem_scanners if s["tool"] in ("bandit", "gitleaks")]
         for sc in offline_scanners:
-            res = run_shell_step(f"sast_{sc['tool']}", f"Ecosystem SAST ({sc['tool']})", sc["command"], workspace)
+            res = run_argv_step(
+                f"sast_{sc['tool']}",
+                f"Ecosystem SAST ({sc['tool']})",
+                sc["argv"],
+                workspace,
+            )
             ecosystem_sast_results.append(res)
             if not res["passed"]:
                 all_commands_passed = False
@@ -362,6 +375,7 @@ def execute_bomber_suite(
         "parallel_execution": True,
         "total_wall_duration_sec": total_wall_sec,
         "baseline_commit": resolved_baseline,
+        "baseline_warnings": baseline_warnings,
         "command_results": command_results,
         "touched_files_scanned": sorted(touched_files),
         "scan_modes": scan_modes,
@@ -384,7 +398,7 @@ def main() -> int:
     parser.add_argument(
         "--run-ecosystem-sast",
         action="store_true",
-        help="Run available offline local SAST tools (bandit, gitleaks) when security_scan is unset",
+        help="Run available offline local SAST tools (bandit, gitleaks) safely via argv (shell=False)",
     )
     args = parser.parse_args()
     try:

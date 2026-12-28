@@ -190,7 +190,21 @@ class TestBomberAndAutoHealing(unittest.TestCase):
         self.assertIn("CWE-78_UNSAFE_SHELL_EXEC", rule_ids)
 
     def test_parallel_qa_stages_execution_and_deterministic_order(self) -> None:
-        import time
+        # Deterministic concurrency overlap test (immune to CI wall-clock jitter)
+        log_file = self.workspace / "qa_intervals.jsonl"
+        helper_script = self.workspace / "record_qa_interval.py"
+        helper_script.write_text(
+            "import json, sys, time\n"
+            "s = time.monotonic()\n"
+            "time.sleep(0.25)\n"
+            "e = time.monotonic()\n"
+            "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps([sys.argv[2], s, e]) + '\\n')\n",
+            encoding="utf-8",
+        )
+
+        def make_cmd(stage: str) -> str:
+            return f"python3 record_qa_interval.py qa_intervals.jsonl {stage}"
 
         backlog = {
             "run_id": self.run_id,
@@ -203,9 +217,9 @@ class TestBomberAndAutoHealing(unittest.TestCase):
                 "max_qa_retries": 2,
                 "qa_commands": {
                     "install": None,
-                    "lint": "python3 -c 'import time; time.sleep(0.35)'",
-                    "typecheck": "python3 -c 'import time; time.sleep(0.35)'",
-                    "unit_test": "python3 -c 'import time; time.sleep(0.35)'",
+                    "lint": make_cmd("lint"),
+                    "typecheck": make_cmd("typecheck"),
+                    "unit_test": make_cmd("unit_test"),
                     "integration_test": None,
                     "security_scan": None,
                     "build": "python3 -c 'print(\"built\")'",
@@ -240,20 +254,51 @@ class TestBomberAndAutoHealing(unittest.TestCase):
         src.mkdir(parents=True, exist_ok=True)
         (src / "clean.py").write_text("X = 1\n", encoding="utf-8")
 
-        t0 = time.monotonic()
         res = subprocess.run(
             [sys.executable, str(BOMBER_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)],
             capture_output=True,
             text=True,
             check=False,
         )
-        elapsed = time.monotonic() - t0
         self.assertEqual(res.returncode, 0, res.stderr)
         report = json.loads(res.stdout)
         self.assertTrue(report["overall_passed"])
         self.assertTrue(report["parallel_execution"])
         self.assertEqual([r["stage"] for r in report["command_results"]], ["lint", "typecheck", "unit_test", "build"])
-        self.assertLess(elapsed, 1.0, f"Expected parallel QA phase, took {elapsed:.2f}s")
+
+        intervals = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(intervals), 3)
+        starts = [row[1] for row in intervals]
+        ends = [row[2] for row in intervals]
+        self.assertLess(max(starts), min(ends), f"QA stages did not run concurrently: {intervals}")
+
+    def test_ecosystem_scanner_prevents_shell_injection_via_argv(self) -> None:
+        # Regression test for SEC-01: filenames containing shell metacharacters MUST NOT trigger OS command execution
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("run_bomber_checks", BOMBER_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+
+        pwned_marker = self.workspace / "pwned.txt"
+        evil_name = "src/evil;touch pwned.txt;.py"
+        (self.workspace / "src").mkdir(parents=True, exist_ok=True)
+        (self.workspace / evil_name).write_text("X = 1\n", encoding="utf-8")
+
+        with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/bandit" if name == "bandit" else None):
+            scanners = mod.detect_ecosystem_scanners(self.workspace, {evil_name})
+
+        self.assertEqual(len(scanners), 1)
+        bandit_entry = scanners[0]
+        self.assertEqual(bandit_entry["tool"], "bandit")
+        # Must use explicit argv list with '--' separator (never unescaped shell string)
+        self.assertEqual(bandit_entry["argv"], ["bandit", "-ll", "-q", "--", evil_name])
+        # Executing run_argv_step with python3 -c 'import sys' verifies shell=False never triggers touch
+        res = mod.run_argv_step("test_safe", "Safe argv", [sys.executable, "-c", "import sys", evil_name], self.workspace)
+        self.assertTrue(res["passed"])
+        self.assertFalse(pwned_marker.exists(), "Shell injection occurred!")
 
 
 if __name__ == "__main__":

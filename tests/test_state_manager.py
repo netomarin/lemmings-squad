@@ -453,6 +453,83 @@ class TestStateManager(unittest.TestCase):
         summary_md = (self.run_dir / "08-final-summary.md").read_text(encoding="utf-8")
         self.assertIn("Implemented TASK-01 cleanly", summary_md)
 
+        # ARCH-01 regression: every key written by state_manager to 03-backlog.json must be allowed by backlog.schema.json
+        schema_path = Path(__file__).resolve().parent.parent / "schemas" / "backlog.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        final_bg = json.loads((self.run_dir / "03-backlog.json").read_text(encoding="utf-8"))
+        allowed_root_keys = set(schema["properties"].keys())
+        self.assertTrue(
+            set(final_bg.keys()).issubset(allowed_root_keys),
+            f"Unexpected root keys violating additionalProperties=false: {set(final_bg.keys()) - allowed_root_keys}",
+        )
+        allowed_qa_keys = set(schema["properties"]["qa_history"]["items"]["properties"].keys())
+        for qa_entry in final_bg.get("qa_history", []):
+            self.assertTrue(set(qa_entry.keys()).issubset(allowed_qa_keys))
+        allowed_dep_keys = set(schema["properties"]["deploy_history"]["items"]["properties"].keys())
+        for dep_entry in final_bg.get("deploy_history", []):
+            self.assertTrue(set(dep_entry.keys()).issubset(allowed_dep_keys))
+
+    def test_fused_final_gate_failure_releases_dev_done_lock_without_deadlock(self) -> None:
+        # REL-01 regression: Fused Final Gate FAILED with --fail-tasks transitions DEV_DONE -> FAILED_VALIDATION
+        # and immediately unlocks retry on 'pro' without deadlocking locked_files!
+        self._create_sample_backlog(collision_in_wave_1=False)
+        bg = json.loads((self.run_dir / "03-backlog.json").read_text(encoding="utf-8"))
+        bg["waves"] = [bg["waves"][0]]
+        (self.run_dir / "03-backlog.json").write_text(json.dumps(bg, indent=2), encoding="utf-8")
+        run_cli("validate-backlog", "--run-dir", str(self.run_dir))
+
+        for tid in ("TASK-01", "TASK-02"):
+            run_cli("update-task", "--run-dir", str(self.run_dir), "--task-id", tid, "--status", "DEV_DONE")
+
+        fail_qa = json.loads(
+            run_cli(
+                "record-qa",
+                "--run-dir",
+                str(self.run_dir),
+                "--verdict",
+                "FAILED",
+                "--fail-tasks",
+                "TASK-02",
+                "--summary",
+                "TASK-02 has SQL injection in src/module_b.py",
+            ).stdout
+        )
+        self.assertEqual(fail_qa["action"], "RETRY_FAILED_TASKS")
+        self.assertEqual(fail_qa["fused_failed_tasks"], ["TASK-02"])
+
+        # next-ready-tasks immediately unlocks TASK-02 on 'pro' (NOT deadlocked!)
+        sched = json.loads(run_cli("next-ready-tasks", "--run-dir", str(self.run_dir)).stdout)
+        self.assertEqual(sched["status"], "TASKS_READY")
+        self.assertEqual([t["id"] for t in sched["executable_tasks"]], ["TASK-02"])
+        self.assertEqual(sched["executable_tasks"][0]["recommended_model"], "pro")
+
+    def test_auto_partition_adds_explicit_depends_on_preserving_precedence_on_retry(self) -> None:
+        # DES-02 regression: auto-partitioned colliding TASK-02 gets TASK-01 in depends_on,
+        # so TASK-02 stays blocked even while TASK-01 is FAILED_VALIDATION!
+        self._create_sample_backlog(collision_in_wave_1=True)
+        res = run_cli("validate-backlog", "--run-dir", str(self.run_dir))
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        bg = json.loads((self.run_dir / "03-backlog.json").read_text(encoding="utf-8"))
+        t2 = bg["waves"][1]["tasks"][0]
+        self.assertEqual(t2["id"], "TASK-02")
+        self.assertIn("TASK-01", t2["depends_on"])
+
+        # Fail TASK-01 -> next-ready-tasks must ONLY dispatch TASK-01 retry, never TASK-02!
+        run_cli(
+            "update-task",
+            "--run-dir",
+            str(self.run_dir),
+            "--task-id",
+            "TASK-01",
+            "--status",
+            "FAILED_VALIDATION",
+            "--feedback",
+            "Fix bug",
+        )
+        sched = json.loads(run_cli("next-ready-tasks", "--run-dir", str(self.run_dir)).stdout)
+        self.assertEqual([t["id"] for t in sched["executable_tasks"]], ["TASK-01"])
+
 
 if __name__ == "__main__":
     unittest.main()
