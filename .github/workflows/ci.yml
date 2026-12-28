@@ -1,0 +1,42 @@
+name: Lemmings Squad CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-matrix:
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax check Python scripts
+        run: |
+          python -m py_compile skills/lemmings-orchestrate/scripts/_cerberus_bridge.py
+          python -m py_compile skills/lemmings-orchestrate/scripts/_git_audit.py
+          python -m py_compile skills/lemmings-orchestrate/scripts/check_deploy_readiness.py
+          python -m py_compile skills/lemmings-orchestrate/scripts/dashboard_server.py
+          python -m py_compile skills/lemmings-orchestrate/scripts/run_bomber_checks.py
+          python -m py_compile skills/lemmings-orchestrate/scripts/state_manager.py
+          python -m py_compile skills/lemmings-orchestrate/scripts/verify_wave.py
+          python -m py_compile skills/lemmings-init/scripts/init_config.py
+
+      - name: Run unit & Marketplace contract test suite
+        run: python -m unittest discover -s tests -v

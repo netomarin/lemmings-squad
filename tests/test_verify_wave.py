@@ -7,7 +7,6 @@ import unittest
 
 VERIFY_SCRIPT = (
     Path(__file__).resolve().parent.parent
-    / "plugin"
     / "skills"
     / "lemmings-orchestrate"
     / "scripts"
@@ -54,7 +53,7 @@ class TestVerifyWave(unittest.TestCase):
                             "target_files": ["src/clean.py"],
                             "test_files": [],
                             "acceptance_criteria": ["Returns 10"],
-                            "verification_cmd": "python3 -c 'import sys; sys.path.insert(0, \"src\"); import clean; assert clean.val() == 10'",
+                            "verification_cmd": f'"{sys.executable}" -c "import sys; sys.path.insert(0, \'src\'); import clean; assert clean.val() == 10"',
                             "status": "DEV_DONE",
                             "attempts": 0,
                             "builder_report_file": f".lemmings/runs/{self.run_id}/04-wave-1-builder-TASK-01.md",
@@ -67,7 +66,7 @@ class TestVerifyWave(unittest.TestCase):
                             "target_files": ["src/stubbed.py"],
                             "test_files": [],
                             "acceptance_criteria": ["No TODOs"],
-                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "verification_cmd": f'"{sys.executable}" -c "exit(0)"',
                             "status": "DEV_DONE",
                             "attempts": 0,
                             "builder_report_file": f".lemmings/runs/{self.run_id}/04-wave-1-builder-TASK-02.md",
@@ -301,17 +300,18 @@ class TestVerifyWave(unittest.TestCase):
         self.assertTrue(report2["all_deterministic_checks_passed"])
 
     def test_parallel_verification_execution_deterministic_overlap(self) -> None:
-        # Deterministic proof of parallel execution without tight wall-clock thresholds:
-        # Each command records its (start, end) monotonic interval; concurrency holds iff max(starts) < min(ends).
-        log_file = self.workspace / "intervals.jsonl"
+        # Deterministic proof of parallel execution without tight wall-clock thresholds or Windows shared-file races:
+        # Each command writes its (start, end) interval to its OWN file; concurrency holds iff max(starts) < min(ends).
+        intervals_dir = self.workspace / "intervals"
+        intervals_dir.mkdir(parents=True, exist_ok=True)
         helper_script = self.workspace / "record_interval.py"
         helper_script.write_text(
             "import json, sys, time\n"
             "s = time.monotonic()\n"
             "time.sleep(0.25)\n"
             "e = time.monotonic()\n"
-            "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
-            "    f.write(json.dumps([sys.argv[2], s, e]) + '\\n')\n",
+            "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+            "    json.dump([sys.argv[2], s, e], f)\n",
             encoding="utf-8",
         )
         backlog = {
@@ -341,7 +341,7 @@ class TestVerifyWave(unittest.TestCase):
                             "target_files": [f"src/m{i}.py"],
                             "test_files": [],
                             "acceptance_criteria": ["Passes"],
-                            "verification_cmd": f"python3 record_interval.py intervals.jsonl TASK-0{i}",
+                            "verification_cmd": f'"{sys.executable}" record_interval.py intervals/TASK-0{i}.json TASK-0{i}',
                             "status": "DEV_DONE",
                             "attempts": 0,
                         }
@@ -369,13 +369,14 @@ class TestVerifyWave(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         report = json.loads(res.stdout)
         self.assertTrue(report["all_deterministic_checks_passed"])
 
-        intervals = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        intervals = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(intervals_dir.glob("*.json"))]
         self.assertEqual(len(intervals), 3)
         starts = [row[1] for row in intervals]
         ends = [row[2] for row in intervals]
@@ -496,7 +497,7 @@ class TestVerifyWave(unittest.TestCase):
                             "target_files": ["src/relatório.py"],
                             "test_files": [],
                             "acceptance_criteria": ["ok"],
-                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "verification_cmd": f'"{sys.executable}" -c "exit(0)"',
                             "status": "DEV_DONE",
                             "attempts": 0,
                         }
@@ -509,6 +510,7 @@ class TestVerifyWave(unittest.TestCase):
             [sys.executable, str(VERIFY_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--wave", "1"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)

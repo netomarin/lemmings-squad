@@ -8,10 +8,10 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-STATE_MANAGER = REPO_ROOT / "plugin" / "skills" / "lemmings-orchestrate" / "scripts" / "state_manager.py"
-WORKFLOW_SCRIPT = REPO_ROOT / "plugin" / "skills" / "lemmings-orchestrate" / "scripts" / "lemmings_workflow.py"
-CLI_BIN = REPO_ROOT / "bin" / "lemmings"
-WATCHER_SCRIPT = REPO_ROOT / "sidecar" / "lemmings_watcher.py"
+STATE_MANAGER = REPO_ROOT / "skills" / "lemmings-orchestrate" / "scripts" / "state_manager.py"
+WORKFLOW_SCRIPT = REPO_ROOT / "skills" / "lemmings-orchestrate" / "scripts" / "lemmings_workflow.py"
+CLI_BIN = REPO_ROOT / "extras" / "cli" / "lemmings"
+WATCHER_SCRIPT = REPO_ROOT / "extras" / "sidecar" / "lemmings_watcher.py"
 
 
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dict]:
@@ -288,7 +288,7 @@ class TestStage6FloaterCliAndWatcher(unittest.TestCase):
 
     def test_deploy_signals_env_scanner_and_preflight_check(self) -> None:
         preflight_script = (
-            REPO_ROOT / "plugin" / "skills" / "lemmings-orchestrate" / "scripts" / "check_deploy_readiness.py"
+            REPO_ROOT / "skills" / "lemmings-orchestrate" / "scripts" / "check_deploy_readiness.py"
         )
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)

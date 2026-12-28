@@ -1,0 +1,31 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "lemmings-squad",
+  "displayName": "Lemmings Squad",
+  "version": "1.0.0",
+  "description": "Deterministic multi-agent SDLC squad for Specification-Driven Development (SDD) and DDD: adaptive complexity triage, parallel DAG execution, Zero-Trust git-diff auditing, optional Cerberus 3-pillar QA gate, and a local Spec Lifecycle Dashboard.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Initialize Lemmings Squad in this repository and discover our QA and build commands",
+    "Use Lemmings Squad to plan and implement a new feature from a specification or request",
+    "Open the Lemmings Spec Lifecycle Dashboard to review delivery metrics and lineage"
+  ],
+  "author": {
+    "name": "Neto Marin",
+    "url": "https://github.com/netomarin"
+  },
+  "homepage": "https://github.com/netomarin/lemmings-squad",
+  "repository": "https://github.com/netomarin/lemmings-squad",
+  "license": "Apache-2.0",
+  "keywords": [
+    "sdlc",
+    "multi-agent",
+    "sdd",
+    "ddd",
+    "dag",
+    "qa",
+    "security",
+    "code-review",
+    "workflow"
+  ]
+}

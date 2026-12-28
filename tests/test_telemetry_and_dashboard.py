@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-STATE_MANAGER = REPO_ROOT / "plugin" / "skills" / "lemmings-orchestrate" / "scripts" / "state_manager.py"
-CLI_BIN = REPO_ROOT / "bin" / "lemmings"
+STATE_MANAGER = REPO_ROOT / "skills" / "lemmings-orchestrate" / "scripts" / "state_manager.py"
+CLI_BIN = REPO_ROOT / "extras" / "cli" / "lemmings"
 
 
 def run_sm(*args: str) -> subprocess.CompletedProcess:

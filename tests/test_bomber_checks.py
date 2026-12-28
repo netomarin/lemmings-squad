@@ -7,7 +7,6 @@ import unittest
 
 SCRIPTS_DIR = (
     Path(__file__).resolve().parent.parent
-    / "plugin"
     / "skills"
     / "lemmings-orchestrate"
     / "scripts"
@@ -190,21 +189,22 @@ class TestBomberAndAutoHealing(unittest.TestCase):
         self.assertIn("CWE-78_UNSAFE_SHELL_EXEC", rule_ids)
 
     def test_parallel_qa_stages_execution_and_deterministic_order(self) -> None:
-        # Deterministic concurrency overlap test (immune to CI wall-clock jitter)
-        log_file = self.workspace / "qa_intervals.jsonl"
+        # Deterministic concurrency overlap test (immune to CI wall-clock jitter and Windows shared-file races)
+        intervals_dir = self.workspace / "qa_intervals"
+        intervals_dir.mkdir(parents=True, exist_ok=True)
         helper_script = self.workspace / "record_qa_interval.py"
         helper_script.write_text(
             "import json, sys, time\n"
             "s = time.monotonic()\n"
             "time.sleep(0.25)\n"
             "e = time.monotonic()\n"
-            "with open(sys.argv[1], 'a', encoding='utf-8') as f:\n"
-            "    f.write(json.dumps([sys.argv[2], s, e]) + '\\n')\n",
+            "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+            "    json.dump([sys.argv[2], s, e], f)\n",
             encoding="utf-8",
         )
 
         def make_cmd(stage: str) -> str:
-            return f"python3 record_qa_interval.py qa_intervals.jsonl {stage}"
+            return f'"{sys.executable}" record_qa_interval.py qa_intervals/{stage}.json {stage}'
 
         backlog = {
             "run_id": self.run_id,
@@ -222,7 +222,7 @@ class TestBomberAndAutoHealing(unittest.TestCase):
                     "unit_test": make_cmd("unit_test"),
                     "integration_test": None,
                     "security_scan": None,
-                    "build": "python3 -c 'print(\"built\")'",
+                    "build": f'"{sys.executable}" -c "print(123)"',
                 },
                 "deploy": {"enabled": False, "environment": "none"},
             },
@@ -241,7 +241,7 @@ class TestBomberAndAutoHealing(unittest.TestCase):
                             "target_files": ["src/clean.py"],
                             "test_files": [],
                             "acceptance_criteria": ["ok"],
-                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "verification_cmd": f'"{sys.executable}" -c "exit(0)"',
                             "status": "VERIFIED",
                             "attempts": 1,
                         }
@@ -258,6 +258,7 @@ class TestBomberAndAutoHealing(unittest.TestCase):
             [sys.executable, str(BOMBER_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -266,7 +267,7 @@ class TestBomberAndAutoHealing(unittest.TestCase):
         self.assertTrue(report["parallel_execution"])
         self.assertEqual([r["stage"] for r in report["command_results"]], ["lint", "typecheck", "unit_test", "build"])
 
-        intervals = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        intervals = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(intervals_dir.glob("*.json"))]
         self.assertEqual(len(intervals), 3)
         starts = [row[1] for row in intervals]
         ends = [row[2] for row in intervals]
