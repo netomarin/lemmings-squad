@@ -5,6 +5,17 @@ execution:
   max_parallel_builders: 4
   max_task_retries: 3
   max_qa_retries: 2
+  compact_reports: true
+  scheduler: "dag_ready_queue" # dag_ready_queue | wave_barrier
+  collision_policy: "auto_partition" # auto_partition | reject | share
+  model_tiering:
+    scout: "flash"
+    builder_initial: "flash"
+    builder_retry: "pro"
+    builder_high_complexity: "pro"
+    inspector: "pro"
+    bomber: "pro"
+    floater: "flash"
   default_approval_mode: "manual" # manual | auto
 
 qa:

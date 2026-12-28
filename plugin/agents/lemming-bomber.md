@@ -31,7 +31,7 @@ You are invoked by `lemming-commander` once 100% of the waves in `03-backlog.jso
 ## Bomber Execution Protocol (5 Steps)
 
 ### Step 1: Run Automated QA & Security Scanner (`run_bomber_checks.py`)
-Execute `run_bomber_checks.py` via `run_command`:
+If not already pre-executed by `lemmings_workflow.py`, execute `run_bomber_checks.py` via `run_command`:
 
 ```bash
 python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/run_bomber_checks.py \
@@ -39,7 +39,13 @@ python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scri
   --run-dir "<workspace_root>/.lemmings/runs/<run-id>"
 ```
 
-This script executes all configured commands in `03-backlog.json` (`install`, `lint`, `typecheck`, `unit_test`, `integration_test`, `security_scan`, `build`) and performs static vulnerability pattern scanning on all touched files.
+This script executes configured global QA stages **in parallel** (`lint`, `typecheck`, `unit_test`, `security_scan` concurrently; then `build` + `integration_test`), runs **git-diff-scoped** SAST scanning across touched files (without false positives on `RegExp.exec()`), and reports available local ecosystem scanners (`semgrep`, `gitleaks`, `bandit`, `npm audit`).
+
+**Fused Final Gate Mode (`fast_track`, single-wave, or final remaining DAG batch):**
+When acting as the **Fused Final Gate** (combining `lemming-inspector` + `lemming-bomber` in one turn to avoid redundant test runs):
+1. Also inspect `verify_wave.py --task-ids <ids> --skip-tests` output (git ownership violations + diff anti-patterns + file existence).
+2. Verify acceptance criteria, wiring, and unit test quality for the final `DEV_DONE` tasks alongside the global QA & OWASP review.
+3. Pass `--verify-tasks "<TASK-01,TASK-02>"` to `state_manager.py record-qa` on `PASSED` so those tasks are atomically promoted to `VERIFIED` in the same lock transaction!
 
 ### Step 2: Deep Security & Regression Review (OWASP Top 10 / CWE Audit)
 Inspect the touched files and `git diff` across the run using `view_file` and `grep_search`:
@@ -82,7 +88,7 @@ executed_at: "<ISO-8601-timestamp>"
 ```
 
 ### Step 4: Record QA Verdict Atomically (`state_manager.py record-qa`)
-Run `state_manager.py record-qa` via `run_command`:
+Run `state_manager.py record-qa` via `run_command` (include `--verify-tasks` when operating in Fused Final Gate mode):
 
 ```bash
 python3 ~/.gemini/config/plugins/lemmings-squad/skills/lemmings-orchestrate/scripts/state_manager.py record-qa \

@@ -1,4 +1,6 @@
+import ast
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,12 +9,13 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATE_MANAGER = REPO_ROOT / "plugin" / "skills" / "lemmings-orchestrate" / "scripts" / "state_manager.py"
+WORKFLOW_SCRIPT = REPO_ROOT / "plugin" / "skills" / "lemmings-orchestrate" / "scripts" / "lemmings_workflow.py"
 CLI_BIN = REPO_ROOT / "bin" / "lemmings"
 WATCHER_SCRIPT = REPO_ROOT / "sidecar" / "lemmings_watcher.py"
 
 
-def run_cmd(cmd: list[str]) -> tuple[int, dict]:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dict]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     out = proc.stdout.strip() or proc.stderr.strip()
     return proc.returncode, json.loads(out) if out else {}
 
@@ -350,9 +353,11 @@ class TestStage6FloaterCliAndWatcher(unittest.TestCase):
             self.assertIn("google-github-actions/auth@v2", cd_yml)
             self.assertIn("GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}", cd_yml)
 
-            # 3. Run check_deploy_readiness.py before setting .env.staging -> ready == False (missing secrets)
+            # 3. Run check_deploy_readiness.py with isolated env before setting .env.staging -> ready == False
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "DATABASE_URL")}
             code, pf_missing = run_cmd(
-                [sys.executable, str(preflight_script), "--workspace", str(ws), "--env", "staging"]
+                [sys.executable, str(preflight_script), "--workspace", str(ws), "--env", "staging"],
+                env=clean_env,
             )
             self.assertEqual(code, 0)
             self.assertFalse(pf_missing["ready"])
@@ -368,10 +373,16 @@ class TestStage6FloaterCliAndWatcher(unittest.TestCase):
                 encoding="utf-8",
             )
             code, pf_ready = run_cmd(
-                [sys.executable, str(preflight_script), "--workspace", str(ws), "--env", "staging"]
+                [sys.executable, str(preflight_script), "--workspace", str(ws), "--env", "staging"],
+                env=clean_env,
             )
             self.assertEqual(code, 0)
             self.assertTrue(pf_ready["ready"])
+
+    def test_lemmings_workflow_script_compiles_with_top_level_await(self) -> None:
+        source = WORKFLOW_SCRIPT.read_text(encoding="utf-8")
+        compiled = compile(source, str(WORKFLOW_SCRIPT), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        self.assertIsNotNone(compiled)
 
 
 if __name__ == "__main__":

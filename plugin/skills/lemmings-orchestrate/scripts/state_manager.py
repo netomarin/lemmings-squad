@@ -111,10 +111,92 @@ def read_json(path: Path) -> Dict[str, Any]:
         return json.load(f)
 
 
-def validate_and_enrich_backlog(backlog: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+def recommend_task_model(task: Dict[str, Any], config: Dict[str, Any] | None = None) -> str:
     """
-    Validate 03-backlog.json structure, DAG dependencies, path safety,
-    and automatically detect file collisions within each wave to set isolation_mode.
+    Model Tiering ("Fast on first try, Heavy on retry"):
+      - Explicit task["model"] wins if provided.
+      - Retries (attempts >= 1) or high-complexity / security-sensitive tasks escalate to 'pro'.
+      - Standard first-attempt tasks use 'flash' for 2-4x lower latency.
+    """
+    if task.get("model"):
+        return str(task["model"])
+    tier_cfg = (config or {}).get("model_tiering", {}) or {}
+    if int(task.get("attempts", 0)) >= 1:
+        return str(tier_cfg.get("builder_retry", "pro"))
+    if task.get("complexity") == "high" or bool(task.get("security_sensitive", False)):
+        return str(tier_cfg.get("builder_high_complexity", "pro"))
+    return str(tier_cfg.get("builder_initial", "flash"))
+
+
+def _partition_wave_collisions(waves: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Split any wave containing overlapping target_files/test_files into sequential
+    collision-free waves so parallel builders never require risky worktree merges.
+    Returns (repartitioned_waves, collision_log).
+    """
+    new_waves: List[Dict[str, Any]] = []
+    collision_log: List[Dict[str, Any]] = []
+
+    for wave in sorted(waves, key=lambda w: w.get("wave_number", 0)):
+        remaining = list(wave.get("tasks", []))
+        sub_index = 0
+        orig_num = wave.get("wave_number", 1)
+        orig_title = wave.get("title", f"Wave {orig_num}")
+
+        while remaining:
+            batch: List[Dict[str, Any]] = []
+            deferred: List[Dict[str, Any]] = []
+            used_files: Dict[str, str] = {}
+
+            for task in remaining:
+                t_id = str(task.get("id", ""))
+                t_files = {
+                    str(f).replace("\\", "/")
+                    for f in (task.get("target_files", []) + task.get("test_files", []))
+                }
+                overlapping = sorted(t_files & set(used_files.keys()))
+                if overlapping and batch:
+                    deferred.append(task)
+                    collision_log.append(
+                        {
+                            "original_wave": orig_num,
+                            "deferred_task_id": t_id,
+                            "colliding_files": overlapping,
+                            "collided_with": sorted({used_files[f] for f in overlapping}),
+                        }
+                    )
+                else:
+                    batch.append(task)
+                    for f in t_files:
+                        used_files[f] = t_id
+
+            sub_wave = dict(wave)
+            sub_wave["tasks"] = batch
+            sub_wave["title"] = orig_title if sub_index == 0 else f"{orig_title} (Auto-Partition {sub_index + 1})"
+            sub_wave["isolation_mode"] = "inherit"
+            sub_wave["file_collision_detected"] = False
+            new_waves.append(sub_wave)
+            remaining = deferred
+            sub_index += 1
+
+    for idx, w in enumerate(new_waves, start=1):
+        w["wave_number"] = idx
+
+    return new_waves, collision_log
+
+
+def validate_and_enrich_backlog(
+    backlog: Dict[str, Any], collision_policy: str = "auto_partition"
+) -> Tuple[Dict[str, Any], List[str]]:
+    """
+    Validate 03-backlog.json structure, DAG dependencies (including cycle detection),
+    and path safety.
+
+    collision_policy:
+      - 'auto_partition' (default): automatically splits same-wave file collisions
+        into sequential collision-free waves (`isolation_mode: 'inherit'`).
+      - 'reject': fails validation if any two tasks in the same wave overlap files.
+      - 'share': legacy fallback setting `isolation_mode: 'share'`.
     """
     errors: List[str] = []
 
@@ -136,11 +218,9 @@ def validate_and_enrich_backlog(backlog: Dict[str, Any]) -> Tuple[Dict[str, Any]
         errors.append("Backlog must contain a non-empty 'waves' list.")
         return backlog, errors
 
-    task_to_wave: Dict[str, int] = {}
-    all_tasks: Dict[str, Dict[str, Any]] = {}
-
-    # First pass: validate individual tasks and map task_id -> wave_number
+    # First pass: validate wave structure and individual task fields
     seen_wave_numbers: Set[int] = set()
+    seen_task_ids: Set[str] = set()
     for wave in waves:
         wave_num = wave.get("wave_number")
         if not isinstance(wave_num, int) or wave_num < 1:
@@ -155,17 +235,13 @@ def validate_and_enrich_backlog(backlog: Dict[str, Any]) -> Tuple[Dict[str, Any]
             errors.append(f"Wave {wave_num} must have a non-empty 'tasks' list.")
             continue
 
-        wave_files_seen: Dict[str, str] = {}
-        collision_detected = False
-
         for task in tasks:
             t_id = task.get("id", "")
             if not TASK_ID_PATTERN.match(str(t_id)):
                 errors.append(f"Invalid task id '{t_id}' in wave {wave_num}. Expected 'TASK-XX'.")
-            if t_id in all_tasks:
+            if t_id in seen_task_ids:
                 errors.append(f"Duplicate task id '{t_id}'.")
-            task_to_wave[t_id] = wave_num
-            all_tasks[t_id] = task
+            seen_task_ids.add(t_id)
 
             if not task.get("title"):
                 errors.append(f"Task {t_id} is missing 'title'.")
@@ -188,34 +264,74 @@ def validate_and_enrich_backlog(backlog: Dict[str, Any]) -> Tuple[Dict[str, Any]
                 task["test_files"] = []
                 test_files = []
 
-            combined_files = set(target_files) | set(test_files)
-            for fpath in combined_files:
+            for fpath in set(target_files) | set(test_files):
                 try:
-                    norm_f = validate_safe_relative_path(fpath, f"{t_id}.files")
-                    if norm_f in wave_files_seen and wave_files_seen[norm_f] != t_id:
-                        collision_detected = True
-                    wave_files_seen[norm_f] = t_id
+                    validate_safe_relative_path(fpath, f"{t_id}.files")
                 except ValueError as e:
                     errors.append(str(e))
 
             task.setdefault("depends_on", [])
             task.setdefault("status", "PENDING")
             task.setdefault("attempts", 0)
-            task.setdefault(
-                "builder_report_file",
-                f".lemmings/runs/{run_id}/04-wave-{wave_num}-builder-{t_id}.md",
-            )
             task.setdefault("inspector_history", [])
 
-        wave["file_collision_detected"] = collision_detected
-        if collision_detected:
-            wave["isolation_mode"] = "share"
-        else:
-            wave.setdefault("isolation_mode", "inherit")
-        wave.setdefault("title", f"Wave {wave_num}")
-        wave["status"] = compute_wave_status(tasks)
+    if errors:
+        return backlog, errors
 
-    # Second pass: validate DAG dependencies (no unknown tasks, no cycles, dependencies must be in earlier waves)
+    # Collision handling across waves
+    auto_repartitioned: List[Dict[str, Any]] = []
+    if collision_policy == "auto_partition":
+        waves, auto_repartitioned = _partition_wave_collisions(waves)
+        backlog["waves"] = waves
+        if auto_repartitioned:
+            backlog["auto_repartitioned_collisions"] = auto_repartitioned
+    else:
+        for wave in waves:
+            w_num = wave.get("wave_number")
+            wave_files_seen: Dict[str, str] = {}
+            collision_detected = False
+            for task in wave.get("tasks", []):
+                t_id = str(task.get("id", ""))
+                for fpath in set(task.get("target_files", [])) | set(task.get("test_files", [])):
+                    norm_f = str(fpath).replace("\\", "/")
+                    if norm_f in wave_files_seen and wave_files_seen[norm_f] != t_id:
+                        collision_detected = True
+                        if collision_policy == "reject":
+                            errors.append(
+                                f"File collision in Wave {w_num}: '{norm_f}' is shared by {wave_files_seen[norm_f]} and {t_id}. "
+                                f"Move one task to a later wave."
+                            )
+                    wave_files_seen[norm_f] = t_id
+            wave["file_collision_detected"] = collision_detected
+            if collision_detected and collision_policy == "share":
+                wave["isolation_mode"] = "share"
+            else:
+                wave.setdefault("isolation_mode", "inherit")
+
+    # Populate default report paths & wave statuses after any auto-partitioning
+    task_to_wave: Dict[str, int] = {}
+    all_tasks: Dict[str, Dict[str, Any]] = {}
+    compact_reports = bool((backlog.get("config") or {}).get("compact_reports", True))
+
+    for wave in backlog.get("waves", []):
+        w_num = wave["wave_number"]
+        wave.setdefault("title", f"Wave {w_num}")
+        wave.setdefault("isolation_mode", "inherit")
+        wave.setdefault("file_collision_detected", False)
+        for task in wave.get("tasks", []):
+            t_id = task["id"]
+            task_to_wave[t_id] = w_num
+            all_tasks[t_id] = task
+            if not compact_reports and not task.get("builder_report_file"):
+                task["builder_report_file"] = f".lemmings/runs/{run_id}/04-wave-{w_num}-builder-{t_id}.md"
+            else:
+                task.setdefault(
+                    "builder_report_file",
+                    f".lemmings/runs/{run_id}/04-wave-{w_num}-builder-{t_id}.md" if not compact_reports else None,
+                )
+        wave["status"] = compute_wave_status(wave.get("tasks", []))
+
+    # Second pass: validate DAG dependencies (no unknown tasks, no cycles, deps in earlier waves)
     for t_id, task in all_tasks.items():
         w_num = task_to_wave[t_id]
         for dep_id in task.get("depends_on", []):
@@ -228,6 +344,26 @@ def validate_and_enrich_backlog(backlog: Dict[str, Any]) -> Tuple[Dict[str, Any]
                     f"DAG violation: Task {t_id} (Wave {w_num}) depends on {dep_id} (Wave {dep_wave}). "
                     f"Dependencies must belong to strictly earlier waves (< {w_num})."
                 )
+
+    # Explicit cycle detection (DFS 3-color) for safety
+    color: Dict[str, int] = {tid: 0 for tid in all_tasks}
+
+    def _has_cycle(node: str) -> bool:
+        color[node] = 1
+        for dep in all_tasks[node].get("depends_on", []):
+            if dep not in all_tasks:
+                continue
+            if color[dep] == 1:
+                return True
+            if color[dep] == 0 and _has_cycle(dep):
+                return True
+        color[node] = 2
+        return False
+
+    for tid in all_tasks:
+        if color[tid] == 0 and _has_cycle(tid):
+            errors.append(f"DAG cycle detected involving task '{tid}'.")
+            break
 
     return backlog, errors
 
@@ -495,14 +631,31 @@ def _run_git_text(workspace: Path, args: List[str]) -> str:
         return ""
 
 
+def collect_git_dirty_files(workspace: Path) -> List[str]:
+    """Capture pre-existing dirty/untracked files outside `.lemmings/` at run start."""
+    raw = _run_git_text(workspace, ["status", "--porcelain"])
+    dirty: List[str] = []
+    for line in raw.splitlines():
+        if len(line) < 4:
+            continue
+        fpath = line[3:].strip()
+        if " -> " in fpath:
+            fpath = fpath.split(" -> ", 1)[-1].strip()
+        fpath = fpath.strip('"').replace("\\", "/")
+        if fpath and not fpath.startswith(".lemmings/") and fpath != ".lemmings":
+            dirty.append(fpath)
+    return sorted(set(dirty))
+
+
 def collect_git_metadata(workspace: Path) -> Dict[str, Any]:
-    """Capture developer identity, repository name, branch, and HEAD commit SHA safely."""
+    """Capture developer identity, repository name, branch, HEAD commit SHA, and baseline dirty files."""
     user_name = _run_git_text(workspace, ["config", "user.name"]) or os.environ.get("USER", "developer")
     user_email = _run_git_text(workspace, ["config", "user.email"]) or f"{user_name}@local"
     remote_url = _run_git_text(workspace, ["config", "--get", "remote.origin.url"])
     branch = _run_git_text(workspace, ["rev-parse", "--abbrev-ref", "HEAD"]) or "main"
     head_commit = _run_git_text(workspace, ["rev-parse", "HEAD"])
     email_domain = user_email.split("@")[-1] if "@" in user_email else "local"
+    dirty_files = collect_git_dirty_files(workspace)
 
     return {
         "developer": {
@@ -517,6 +670,8 @@ def collect_git_metadata(workspace: Path) -> Dict[str, Any]:
             "branch": branch,
             "head_commit": head_commit,
         },
+        "baseline_commit": head_commit,
+        "baseline_dirty_files": dirty_files,
         "delivered_file_hashes": {},
     }
 
@@ -722,9 +877,15 @@ def cmd_validate_backlog(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "errors": [f"File not found: {backlog_path}"]}), file=sys.stderr)
         return 1
 
+    collision_policy = getattr(args, "collision_policy", "auto_partition") or "auto_partition"
+    if getattr(args, "strict_no_collisions", False):
+        collision_policy = "reject"
+    elif getattr(args, "allow_share_collisions", False):
+        collision_policy = "share"
+
     with file_lock(run_dir):
         backlog = read_json(backlog_path)
-        backlog, errors = validate_and_enrich_backlog(backlog)
+        backlog, errors = validate_and_enrich_backlog(backlog, collision_policy=collision_policy)
         if errors:
             print(json.dumps({"ok": False, "errors": errors}, indent=2), file=sys.stderr)
             return 1
@@ -742,6 +903,8 @@ def cmd_validate_backlog(args: argparse.Namespace) -> int:
                 {
                     "ok": True,
                     "run_id": backlog["run_id"],
+                    "collision_policy": collision_policy,
+                    "auto_repartitioned_collisions": backlog.get("auto_repartitioned_collisions", []),
                     "total_waves": len(backlog["waves"]),
                     "total_tasks": sum(len(w["tasks"]) for w in backlog["waves"]),
                     "waves_summary": [
@@ -769,13 +932,15 @@ def cmd_next_wave(args: argparse.Namespace) -> int:
 
     with file_lock(run_dir):
         backlog = read_json(backlog_path)
-        max_retries = backlog.get("config", {}).get("max_task_retries", 3)
+        cfg = backlog.get("config", {}) or {}
+        max_retries = cfg.get("max_task_retries", 3)
 
         if backlog.get("status") == "HALTED":
             print(json.dumps({"ok": True, "status": "HALTED", "wave": None}, indent=2))
             return 0
 
-        for wave in sorted(backlog.get("waves", []), key=lambda w: w["wave_number"]):
+        sorted_waves = sorted(backlog.get("waves", []), key=lambda w: w["wave_number"])
+        for idx, wave in enumerate(sorted_waves):
             w_status = compute_wave_status(wave.get("tasks", []))
             if w_status == "VERIFIED":
                 continue
@@ -788,11 +953,14 @@ def cmd_next_wave(args: argparse.Namespace) -> int:
                 )
                 return 0
 
-            executable = [
-                t
-                for t in wave.get("tasks", [])
-                if t.get("status") in ("PENDING", "FAILED_VALIDATION") and t.get("attempts", 0) < max_retries
-            ]
+            executable = []
+            for t in wave.get("tasks", []):
+                if t.get("status") in ("PENDING", "FAILED_VALIDATION") and t.get("attempts", 0) < max_retries:
+                    enriched = dict(t)
+                    enriched["recommended_model"] = recommend_task_model(t, cfg)
+                    executable.append(enriched)
+
+            is_last_wave = idx == len(sorted_waves) - 1
             step_status = "WAVE_DEV_DONE" if (w_status == "DEV_DONE" and not executable) else "WAVE_READY"
             print(
                 json.dumps(
@@ -804,6 +972,8 @@ def cmd_next_wave(args: argparse.Namespace) -> int:
                         "isolation_mode": wave.get("isolation_mode", "inherit"),
                         "file_collision_detected": wave.get("file_collision_detected", False),
                         "wave_status": w_status,
+                        "is_final_wave": is_last_wave,
+                        "can_use_fused_final_gate": is_last_wave,
                         "all_wave_tasks": wave.get("tasks", []),
                         "executable_tasks": executable,
                     },
@@ -813,6 +983,168 @@ def cmd_next_wave(args: argparse.Namespace) -> int:
             return 0
 
         print(json.dumps({"ok": True, "status": "ALL_WAVES_VERIFIED", "wave": None}, indent=2))
+    return 0
+
+
+def cmd_next_ready_tasks(args: argparse.Namespace) -> int:
+    """
+    DAG Ready-Queue Scheduler (eliminates Wave Barrier straggler latency).
+
+    Returns ALL non-colliding PENDING / FAILED_VALIDATION tasks across all waves
+    whose `depends_on` are 100% VERIFIED and whose files do not collide with any
+    currently IN_PROGRESS / DEV_DONE task or each other, enriched with model tiering
+    (`flash` on first try, `pro` on retry or high complexity).
+    """
+    run_dir = Path(args.run_dir).resolve()
+    backlog_path = run_dir / "03-backlog.json"
+    if not backlog_path.exists():
+        print(json.dumps({"ok": False, "error": f"Missing {backlog_path}"}), file=sys.stderr)
+        return 1
+
+    max_concurrency = max(1, int(getattr(args, "max_concurrency", 6) or 6))
+
+    with file_lock(run_dir):
+        backlog = read_json(backlog_path)
+        cfg = backlog.get("config", {}) or {}
+        max_retries = int(cfg.get("max_task_retries", 3))
+
+        all_tasks_with_wave: List[Tuple[int, Dict[str, Any]]] = []
+        for wave in sorted(backlog.get("waves", []), key=lambda w: w.get("wave_number", 0)):
+            w_num = int(wave.get("wave_number", 1))
+            for task in wave.get("tasks", []):
+                all_tasks_with_wave.append((w_num, task))
+
+        if backlog.get("status") == "HALTED":
+            halted_ids = [t["id"] for _, t in all_tasks_with_wave if t.get("status") == "HALTED"]
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "HALTED",
+                        "halted_tasks": halted_ids,
+                        "executable_tasks": [],
+                        "ready_for_inspection": [],
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        halted_ids = [
+            t["id"]
+            for _, t in all_tasks_with_wave
+            if t.get("status") == "HALTED"
+            or (t.get("status") == "FAILED_VALIDATION" and int(t.get("attempts", 0)) >= max_retries)
+        ]
+        if halted_ids:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "HALTED",
+                        "halted_tasks": halted_ids,
+                        "executable_tasks": [],
+                        "ready_for_inspection": [],
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        verified_ids: Set[str] = {
+            t["id"] for _, t in all_tasks_with_wave if t.get("status") == "VERIFIED"
+        }
+        if len(verified_ids) == len(all_tasks_with_wave):
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "ALL_TASKS_VERIFIED",
+                        "status_compat": "ALL_WAVES_VERIFIED",
+                        "executable_tasks": [],
+                        "ready_for_inspection": [],
+                        "in_progress_tasks": [],
+                        "can_use_fused_final_gate": False,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        in_progress_tasks: List[Dict[str, Any]] = []
+        ready_for_inspection: List[Dict[str, Any]] = []
+        locked_files: Set[str] = set()
+
+        for w_num, task in all_tasks_with_wave:
+            st = task.get("status", "PENDING")
+            if st in ("IN_PROGRESS", "DEV_DONE"):
+                for f in task.get("target_files", []) + task.get("test_files", []):
+                    locked_files.add(str(f).replace("\\", "/"))
+            if st == "IN_PROGRESS":
+                in_progress_tasks.append({"id": task["id"], "wave_number": w_num, "title": task.get("title")})
+            elif st == "DEV_DONE":
+                item = dict(task)
+                item["wave_number"] = w_num
+                ready_for_inspection.append(item)
+
+        executable_tasks: List[Dict[str, Any]] = []
+        selected_files: Set[str] = set(locked_files)
+        for w_num, task in all_tasks_with_wave:
+            if len(executable_tasks) >= max_concurrency:
+                break
+            st = task.get("status", "PENDING")
+            if st not in ("PENDING", "FAILED_VALIDATION"):
+                continue
+            if int(task.get("attempts", 0)) >= max_retries:
+                continue
+            deps = task.get("depends_on", []) or []
+            if not all(d in verified_ids for d in deps):
+                continue
+            t_files = {
+                str(f).replace("\\", "/")
+                for f in (task.get("target_files", []) + task.get("test_files", []))
+            }
+            if t_files & selected_files:
+                continue
+            selected_files.update(t_files)
+            enriched = dict(task)
+            enriched["wave_number"] = w_num
+            enriched["recommended_model"] = recommend_task_model(task, cfg)
+            executable_tasks.append(enriched)
+
+        # Fused Final Gate is eligible when all non-verified tasks are in ready_for_inspection
+        # (zero pending/failed/in_progress tasks remain in the entire DAG)
+        remaining_not_verified = len(all_tasks_with_wave) - len(verified_ids)
+        can_use_fused_final_gate = (
+            len(ready_for_inspection) > 0
+            and len(ready_for_inspection) == remaining_not_verified
+            and len(in_progress_tasks) == 0
+        )
+
+        if executable_tasks:
+            sched_status = "TASKS_READY"
+        elif ready_for_inspection:
+            sched_status = "INSPECTION_READY"
+        else:
+            sched_status = "IN_PROGRESS_WAIT"
+
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "status": sched_status,
+                    "total_tasks": len(all_tasks_with_wave),
+                    "verified_count": len(verified_ids),
+                    "in_progress_tasks": in_progress_tasks,
+                    "ready_for_inspection": ready_for_inspection,
+                    "executable_tasks": executable_tasks,
+                    "can_use_fused_final_gate": can_use_fused_final_gate,
+                    "inspector_recommended_model": str((cfg.get("model_tiering") or {}).get("inspector", "pro")),
+                    "bomber_recommended_model": str((cfg.get("model_tiering") or {}).get("bomber", "pro")),
+                },
+                indent=2,
+            )
+        )
     return 0
 
 
@@ -846,22 +1178,34 @@ def cmd_update_task(args: argparse.Namespace) -> int:
                 args.builder_report, "builder_report"
             )
 
+        summary_json_raw = getattr(args, "summary_json", None)
+        compact_summary = getattr(args, "compact_summary", None)
+        parsed_summary: Any = None
+        if summary_json_raw:
+            parsed_summary = json.loads(summary_json_raw)
+        elif compact_summary:
+            parsed_summary = {"summary": compact_summary, "timestamp": now_iso()}
+
+        if parsed_summary is not None and args.status in ("IN_PROGRESS", "DEV_DONE"):
+            found_task["builder_summary"] = parsed_summary
+
         if args.status == "FAILED_VALIDATION":
             found_task["attempts"] = int(found_task.get("attempts", 0)) + 1
             insp_rep = (
                 validate_safe_relative_path(args.inspector_report, "inspector_report")
                 if args.inspector_report
-                else f".lemmings/runs/{backlog['run_id']}/05-wave-{found_wave['wave_number']}-inspector-attempt-{found_task['attempts']}.md"
+                else None
             )
-            found_task.setdefault("inspector_history", []).append(
-                {
-                    "attempt": found_task["attempts"],
-                    "verdict": "FAILED_VALIDATION",
-                    "feedback": args.feedback or "Validation failed.",
-                    "report_file": insp_rep,
-                    "timestamp": now_iso(),
-                }
-            )
+            entry: Dict[str, Any] = {
+                "attempt": found_task["attempts"],
+                "verdict": "FAILED_VALIDATION",
+                "feedback": args.feedback or "Validation failed.",
+                "report_file": insp_rep or "compact-json",
+                "timestamp": now_iso(),
+            }
+            if parsed_summary is not None:
+                entry["details"] = parsed_summary
+            found_task.setdefault("inspector_history", []).append(entry)
             if found_task["attempts"] >= max_retries:
                 found_task["status"] = "HALTED"
             else:
@@ -871,18 +1215,19 @@ def cmd_update_task(args: argparse.Namespace) -> int:
             insp_rep = (
                 validate_safe_relative_path(args.inspector_report, "inspector_report")
                 if args.inspector_report
-                else f".lemmings/runs/{backlog['run_id']}/05-wave-{found_wave['wave_number']}-inspector-attempt-{attempt_num}.md"
+                else None
             )
             found_task["status"] = "VERIFIED"
-            found_task.setdefault("inspector_history", []).append(
-                {
-                    "attempt": attempt_num,
-                    "verdict": "VERIFIED",
-                    "feedback": args.feedback or "All acceptance criteria and tests verified.",
-                    "report_file": insp_rep,
-                    "timestamp": now_iso(),
-                }
-            )
+            entry = {
+                "attempt": attempt_num,
+                "verdict": "VERIFIED",
+                "feedback": args.feedback or "All acceptance criteria and tests verified.",
+                "report_file": insp_rep or "compact-json",
+                "timestamp": now_iso(),
+            }
+            if parsed_summary is not None:
+                entry["details"] = parsed_summary
+            found_task.setdefault("inspector_history", []).append(entry)
         else:
             found_task["status"] = args.status
 
@@ -992,6 +1337,9 @@ def cmd_check_wave_gate(args: argparse.Namespace) -> int:
 def cmd_record_qa(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     backlog_path = run_dir / "03-backlog.json"
+    verify_tasks_raw = getattr(args, "verify_tasks", None) or ""
+    verify_task_ids = [t.strip() for t in verify_tasks_raw.split(",") if t.strip()]
+
     with file_lock(run_dir):
         backlog = read_json(backlog_path)
         run_id = backlog.get("run_id", run_dir.name)
@@ -1004,12 +1352,35 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
             if args.report
             else f".lemmings/runs/{run_id}/06-bomber-qa-security-attempt-{qa_attempts}.md"
         )
+
+        # Fused Final Gate support: atomically promote specified DEV_DONE tasks to VERIFIED on PASSED
+        fused_verified: List[str] = []
+        if args.verdict == "PASSED" and verify_task_ids:
+            wanted = set(verify_task_ids)
+            for wave in backlog.get("waves", []):
+                for task in wave.get("tasks", []):
+                    if task.get("id") in wanted and task.get("status") != "VERIFIED":
+                        attempt_num = max(1, int(task.get("attempts", 0)) + 1)
+                        task["status"] = "VERIFIED"
+                        task.setdefault("inspector_history", []).append(
+                            {
+                                "attempt": attempt_num,
+                                "verdict": "VERIFIED",
+                                "feedback": args.summary or "Verified via Fused Final Gate (Inspector + Bomber).",
+                                "report_file": report_rel,
+                                "timestamp": now_iso(),
+                            }
+                        )
+                        fused_verified.append(task["id"])
+                wave["status"] = compute_wave_status(wave.get("tasks", []))
+
         backlog.setdefault("qa_history", []).append(
             {
                 "attempt": qa_attempts,
                 "verdict": args.verdict,
                 "report_file": report_rel,
                 "summary": args.summary or "",
+                "fused_verified_tasks": fused_verified,
                 "timestamp": now_iso(),
             }
         )
@@ -1038,6 +1409,7 @@ def cmd_record_qa(args: argparse.Namespace) -> int:
                     "qa_attempt": qa_attempts,
                     "verdict": args.verdict,
                     "action": action,
+                    "fused_verified_tasks": fused_verified,
                     "report_file": report_rel,
                     "backlog_status": backlog["status"],
                 },
@@ -1099,6 +1471,128 @@ def cmd_add_hotfix_wave(args: argparse.Namespace) -> int:
                     "wave_number": next_wave_num,
                     "isolation_mode": new_wave["isolation_mode"],
                     "task_ids": [t["id"] for t in raw_tasks],
+                },
+                indent=2,
+            )
+        )
+    return 0
+
+
+def cmd_evaluate_deploy(args: argparse.Namespace) -> int:
+    """
+    Deterministic Floater Short-Circuit:
+    Evaluates whether a deployment is actually requested & configured BEFORE spawning
+    a `lemming-floater` LLM subagent. When deploy is disabled / 'none' / unconfigured,
+    immediately records SKIPPED + lightweight report and returns `should_invoke_floater: false`.
+    """
+    workspace = Path(args.workspace).resolve()
+    run_dir = Path(args.run_dir).resolve()
+    backlog_path = run_dir / "03-backlog.json"
+    status_path = run_dir / "00-run-status.json"
+
+    with file_lock(run_dir):
+        backlog = read_json(backlog_path) if backlog_path.exists() else {}
+        run_status = read_json(status_path) if status_path.exists() else {}
+        run_id = backlog.get("run_id") or run_status.get("run_id") or run_dir.name
+
+        env_name = (
+            getattr(args, "env", None)
+            or run_status.get("deploy_target")
+            or (backlog.get("config", {}).get("deploy", {}) or {}).get("environment")
+            or "none"
+        )
+
+        cfg_path = workspace / ".lemmings" / "config.json"
+        ws_cfg: Dict[str, Any] = {}
+        if cfg_path.exists():
+            try:
+                ws_cfg = read_json(cfg_path)
+            except Exception:
+                ws_cfg = {}
+
+        ws_deploy = ws_cfg.get("deploy", {}) or {}
+        bg_deploy = (backlog.get("config", {}) or {}).get("deploy", {}) or {}
+        strategy = ws_deploy.get("default_strategy", "on_param")
+        envs = ws_deploy.get("environments", {}) or {}
+        env_block = envs.get(env_name, {}) if isinstance(envs.get(env_name), dict) else {}
+        deploy_cmd = str(env_block.get("command") or bg_deploy.get("command") or "").strip()
+
+        should_skip = (
+            env_name == "none"
+            or strategy == "never"
+            or (not deploy_cmd and not bool(bg_deploy.get("enabled", False)))
+        )
+
+        if should_skip:
+            reason = (
+                f"Deploy short-circuited deterministically (env='{env_name}', "
+                f"strategy='{strategy}', command='{deploy_cmd or 'none'}') — skipped spawning lemming-floater."
+            )
+            report_rel = f".lemmings/runs/{run_id}/07-floater-deploy-none.md"
+            report_abs = run_dir / "07-floater-deploy-none.md"
+            atomic_write_text(
+                report_abs,
+                "\n".join(
+                    [
+                        "---",
+                        f'run_id: "{run_id}"',
+                        'step: "07-floater-deploy"',
+                        'environment: "none"',
+                        'verdict: "SKIPPED"',
+                        'short_circuited: true',
+                        f'recorded_at: "{now_iso()}"',
+                        "---",
+                        "",
+                        "# Relatório de Deploy (`SKIPPED` — Short-Circuit Determinístico)",
+                        "",
+                        f"- **Motivo:** {reason}",
+                        "",
+                    ]
+                ),
+            )
+            if backlog:
+                backlog.setdefault("deploy_history", []).append(
+                    {
+                        "environment": "none",
+                        "verdict": "SKIPPED",
+                        "report_file": report_rel,
+                        "summary": reason,
+                        "short_circuited": True,
+                        "timestamp": now_iso(),
+                    }
+                )
+                atomic_write_json(backlog_path, backlog)
+                atomic_write_text(run_dir / "03-backlog.md", render_backlog_markdown(backlog))
+                sync_run_status(run_dir, backlog, current_step_override="07_DEPLOY_SKIPPED")
+
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "should_invoke_floater": False,
+                        "short_circuited": True,
+                        "environment": "none",
+                        "verdict": "SKIPPED",
+                        "action": "FINALIZE_RUN",
+                        "report_file": report_rel,
+                        "reason": reason,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        tier_cfg = (backlog.get("config", {}) or {}).get("model_tiering", {}) or {}
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "should_invoke_floater": True,
+                    "short_circuited": False,
+                    "environment": env_name,
+                    "deploy_cmd": deploy_cmd,
+                    "recommended_model": str(tier_cfg.get("floater", "flash")),
+                    "action": "INVOKE_FLOATER",
                 },
                 indent=2,
             )
@@ -1229,7 +1723,14 @@ def render_final_summary_markdown(
         w_num = w.get("wave_number")
         for t in w.get("tasks", []):
             t_files = ", ".join(f"`{f}`" for f in t.get("target_files", []))
-            b_rep = f"`{t.get('builder_report_file', '')}`" if t.get("builder_report_file") else "-"
+            b_rep_file = t.get("builder_report_file")
+            b_sum = t.get("builder_summary")
+            if b_rep_file:
+                b_rep = f"`{b_rep_file}`"
+            elif isinstance(b_sum, dict) and b_sum.get("summary"):
+                b_rep = str(b_sum["summary"])[:120]
+            else:
+                b_rep = "compact-json"
             lines.append(
                 f"| Wave {w_num} | `{t.get('id')}` | {t.get('title')} | `{t.get('status')}` | "
                 f"{t.get('attempts', 0)} | {t_files} | {b_rep} |"
@@ -1907,22 +2408,48 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_val = sub.add_parser(
         "validate-backlog",
-        help="Validate 03-backlog.json DAG, detect file collisions, and render 03-backlog.md",
+        help="Validate 03-backlog.json DAG, auto-partition file collisions, and render 03-backlog.md",
     )
     p_val.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")
+    p_val.add_argument(
+        "--collision-policy",
+        default="auto_partition",
+        choices=["auto_partition", "reject", "share"],
+        help="How to handle same-wave file collisions (default: auto_partition into sequential waves)",
+    )
+    p_val.add_argument(
+        "--strict-no-collisions",
+        action="store_true",
+        help="Shortcut for --collision-policy reject",
+    )
+    p_val.add_argument(
+        "--allow-share-collisions",
+        action="store_true",
+        help="Shortcut for legacy --collision-policy share",
+    )
     p_val.set_defaults(func=cmd_validate_backlog)
 
     p_next = sub.add_parser("next-wave", help="Return next executable wave and tasks in JSON")
     p_next.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")
     p_next.set_defaults(func=cmd_next_wave)
 
+    p_dag = sub.add_parser(
+        "next-ready-tasks",
+        help="DAG Ready-Queue scheduler: return all non-colliding tasks whose dependencies are VERIFIED",
+    )
+    p_dag.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")
+    p_dag.add_argument("--max-concurrency", type=int, default=6, help="Max concurrent tasks to dispatch")
+    p_dag.set_defaults(func=cmd_next_ready_tasks)
+
     p_upd = sub.add_parser("update-task", help="Atomically update task status and sync 03-backlog.md")
     p_upd.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")
     p_upd.add_argument("--task-id", required=True, help="Task ID (e.g., TASK-01)")
     p_upd.add_argument("--status", required=True, choices=sorted(VALID_TASK_STATUSES))
-    p_upd.add_argument("--builder-report", default=None, help="Relative path to 04-wave-W-builder-TASK.md")
-    p_upd.add_argument("--inspector-report", default=None, help="Relative path to 05-wave-W-inspector-attempt-A.md")
+    p_upd.add_argument("--builder-report", default=None, help="Optional relative path to 04-wave-W-builder-TASK.md")
+    p_upd.add_argument("--inspector-report", default=None, help="Optional relative path to 05-wave-W-inspector-attempt-A.md")
     p_upd.add_argument("--feedback", default=None, help="Inspector validation feedback")
+    p_upd.add_argument("--compact-summary", default=None, help="Concise 1-line summary (compact JSON mode)")
+    p_upd.add_argument("--summary-json", default=None, help="Structured JSON evidence payload (replaces verbose MD)")
     p_upd.set_defaults(func=cmd_update_task)
 
     p_gate = sub.add_parser("check-wave-gate", help="Check if wave passed, needs retry, or hit circuit breaker")
@@ -1935,12 +2462,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_qa.add_argument("--verdict", required=True, choices=["PASSED", "FAILED"])
     p_qa.add_argument("--report", default=None, help="Relative path to 06-bomber-qa-security-attempt-A.md")
     p_qa.add_argument("--summary", default=None, help="Summary of QA/security findings")
+    p_qa.add_argument(
+        "--verify-tasks",
+        default=None,
+        help="Comma-separated DEV_DONE Task IDs to atomically mark VERIFIED in a Fused Final Gate",
+    )
     p_qa.set_defaults(func=cmd_record_qa)
 
     p_hf = sub.add_parser("add-hotfix-wave", help="Append a corrective Hotfix Wave after Bomber QA/Security failure")
     p_hf.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")
     p_hf.add_argument("--tasks-json", required=True, help="JSON string of hotfix task(s) to add")
     p_hf.set_defaults(func=cmd_add_hotfix_wave)
+
+    p_evdep = sub.add_parser(
+        "evaluate-deploy",
+        help="Deterministically short-circuit Floater when deploy is disabled/none, or confirm Floater invocation",
+    )
+    p_evdep.add_argument("--workspace", required=True, help="Target repository root path")
+    p_evdep.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")
+    p_evdep.add_argument("--env", default=None, help="Optional deploy target override")
+    p_evdep.set_defaults(func=cmd_evaluate_deploy)
 
     p_dep = sub.add_parser("record-deploy", help="Record Floater staging/test deployment verdict")
     p_dep.add_argument("--run-dir", required=True, help="Path to .lemmings/runs/<run-id>")

@@ -191,13 +191,29 @@ class TestStateManager(unittest.TestCase):
         self.assertTrue((self.run_dir / "03-backlog.md").exists())
         self.assertTrue((self.run_dir / "00-run-status.json").exists())
 
-        # 2. Overlapping target_files in Wave 1 -> automatically switches to 'share'
+        # 2. Overlapping target_files in Wave 1 -> default auto_partition splits into sequential collision-free waves!
         self._create_sample_backlog(collision_in_wave_1=True)
         res2 = run_cli("validate-backlog", "--run-dir", str(self.run_dir))
         self.assertEqual(res2.returncode, 0, res2.stderr)
         out2 = json.loads(res2.stdout)
-        self.assertEqual(out2["waves_summary"][0]["isolation_mode"], "share")
-        self.assertTrue(out2["waves_summary"][0]["file_collision_detected"])
+        self.assertEqual(out2["collision_policy"], "auto_partition")
+        self.assertEqual(out2["total_waves"], 3)
+        self.assertEqual(len(out2["auto_repartitioned_collisions"]), 1)
+        self.assertTrue(all(w["isolation_mode"] == "inherit" for w in out2["waves_summary"]))
+        self.assertTrue(all(not w["file_collision_detected"] for w in out2["waves_summary"]))
+
+        # 3. Strict rejection mode (--strict-no-collisions) fails validation on same-wave collisions
+        self._create_sample_backlog(collision_in_wave_1=True)
+        res3 = run_cli("validate-backlog", "--run-dir", str(self.run_dir), "--strict-no-collisions")
+        self.assertNotEqual(res3.returncode, 0)
+
+        # 4. Legacy opt-in (--allow-share-collisions) still supports 'share'
+        self._create_sample_backlog(collision_in_wave_1=True)
+        res4 = run_cli("validate-backlog", "--run-dir", str(self.run_dir), "--allow-share-collisions")
+        self.assertEqual(res4.returncode, 0, res4.stderr)
+        out4 = json.loads(res4.stdout)
+        self.assertEqual(out4["waves_summary"][0]["isolation_mode"], "share")
+        self.assertTrue(out4["waves_summary"][0]["file_collision_detected"])
 
     def test_next_wave_and_retry_circuit_breaker_lifecycle(self) -> None:
         self._create_sample_backlog(collision_in_wave_1=False)
@@ -234,6 +250,208 @@ class TestStateManager(unittest.TestCase):
         gate_cb = json.loads(run_cli("check-wave-gate", "--run-dir", str(self.run_dir), "--wave", "1").stdout)
         self.assertEqual(gate_cb["gate"], "CIRCUIT_BREAKER")
         self.assertEqual(gate_cb["halted_tasks"], ["TASK-02"])
+
+    def test_dag_ready_queue_eliminates_wave_barrier_and_applies_model_tiering(self) -> None:
+        # Wave 1: TASK-01, TASK-02. Wave 2: TASK-03 (depends ONLY on TASK-01), TASK-04 (depends ONLY on TASK-02)
+        backlog = {
+            "run_id": self.run_id,
+            "step": "03-backlog",
+            "spec_path": "docs/specs/dag.md",
+            "plan_path": f".lemmings/runs/{self.run_id}/02-implementation-plan.md",
+            "status": "READY",
+            "config": {
+                "max_task_retries": 3,
+                "max_qa_retries": 2,
+                "qa_commands": {},
+                "deploy": {"enabled": False, "environment": "none"},
+            },
+            "waves": [
+                {
+                    "wave_number": 1,
+                    "title": "Wave 1",
+                    "isolation_mode": "inherit",
+                    "status": "PENDING",
+                    "tasks": [
+                        {
+                            "id": "TASK-01",
+                            "title": "Auth Core",
+                            "description": "Core",
+                            "depends_on": [],
+                            "target_files": ["src/a.py"],
+                            "test_files": ["tests/test_a.py"],
+                            "acceptance_criteria": ["ok"],
+                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "status": "PENDING",
+                            "attempts": 0,
+                        },
+                        {
+                            "id": "TASK-02",
+                            "title": "Billing Core",
+                            "description": "Billing",
+                            "depends_on": [],
+                            "target_files": ["src/b.py"],
+                            "test_files": ["tests/test_b.py"],
+                            "acceptance_criteria": ["ok"],
+                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "status": "PENDING",
+                            "attempts": 0,
+                        },
+                    ],
+                },
+                {
+                    "wave_number": 2,
+                    "title": "Wave 2",
+                    "isolation_mode": "inherit",
+                    "status": "PENDING",
+                    "tasks": [
+                        {
+                            "id": "TASK-03",
+                            "title": "Auth API",
+                            "description": "Depends only on TASK-01",
+                            "depends_on": ["TASK-01"],
+                            "target_files": ["src/a_api.py"],
+                            "test_files": ["tests/test_a_api.py"],
+                            "acceptance_criteria": ["ok"],
+                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "status": "PENDING",
+                            "attempts": 0,
+                        },
+                        {
+                            "id": "TASK-04",
+                            "title": "Billing API",
+                            "description": "Depends only on TASK-02",
+                            "depends_on": ["TASK-02"],
+                            "target_files": ["src/b_api.py"],
+                            "test_files": ["tests/test_b_api.py"],
+                            "acceptance_criteria": ["ok"],
+                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "status": "PENDING",
+                            "attempts": 0,
+                            "complexity": "high",
+                        },
+                    ],
+                },
+            ],
+        }
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "03-backlog.json").write_text(json.dumps(backlog, indent=2), encoding="utf-8")
+        run_cli("validate-backlog", "--run-dir", str(self.run_dir))
+
+        # Initial batch: TASK-01 & TASK-02 on 'flash'
+        r1 = json.loads(run_cli("next-ready-tasks", "--run-dir", str(self.run_dir)).stdout)
+        self.assertEqual(r1["status"], "TASKS_READY")
+        self.assertEqual([t["id"] for t in r1["executable_tasks"]], ["TASK-01", "TASK-02"])
+        self.assertTrue(all(t["recommended_model"] == "flash" for t in r1["executable_tasks"]))
+
+        # TASK-01 passes VERIFIED, while TASK-02 fails validation (attempt 1)
+        run_cli("update-task", "--run-dir", str(self.run_dir), "--task-id", "TASK-01", "--status", "VERIFIED")
+        run_cli(
+            "update-task",
+            "--run-dir",
+            str(self.run_dir),
+            "--task-id",
+            "TASK-02",
+            "--status",
+            "FAILED_VALIDATION",
+            "--feedback",
+            "Missing edge case",
+        )
+
+        # DAG Ready-Queue immediately unlocks TASK-03 (Wave 2) WITHOUT waiting for TASK-02!
+        # And TASK-02 automatically escalates to 'pro' on retry while TASK-03 starts on 'flash'!
+        r2 = json.loads(run_cli("next-ready-tasks", "--run-dir", str(self.run_dir)).stdout)
+        self.assertEqual(r2["status"], "TASKS_READY")
+        by_id = {t["id"]: t for t in r2["executable_tasks"]}
+        self.assertEqual(set(by_id.keys()), {"TASK-02", "TASK-03"})
+        self.assertEqual(by_id["TASK-02"]["recommended_model"], "pro")
+        self.assertEqual(by_id["TASK-03"]["recommended_model"], "flash")
+
+        # Verify TASK-02 & TASK-03 -> TASK-04 (complexity='high') gets 'pro' even on attempt 0
+        run_cli("update-task", "--run-dir", str(self.run_dir), "--task-id", "TASK-02", "--status", "VERIFIED")
+        run_cli("update-task", "--run-dir", str(self.run_dir), "--task-id", "TASK-03", "--status", "VERIFIED")
+        r3 = json.loads(run_cli("next-ready-tasks", "--run-dir", str(self.run_dir)).stdout)
+        self.assertEqual([t["id"] for t in r3["executable_tasks"]], ["TASK-04"])
+        self.assertEqual(r3["executable_tasks"][0]["recommended_model"], "pro")
+
+    def test_compact_json_fused_final_gate_and_floater_short_circuit(self) -> None:
+        run_cli(
+            "init-run",
+            "--workspace",
+            str(self.workspace),
+            "--run-id",
+            self.run_id,
+            "--mode",
+            "fast_track",
+            "--prompt",
+            "Add healthcheck endpoint",
+        )
+        self._create_sample_backlog(collision_in_wave_1=False)
+        # Keep only Wave 1 for single-wave fused final gate test
+        bg = json.loads((self.run_dir / "03-backlog.json").read_text(encoding="utf-8"))
+        bg["waves"] = [bg["waves"][0]]
+        (self.run_dir / "03-backlog.json").write_text(json.dumps(bg, indent=2), encoding="utf-8")
+        run_cli("validate-backlog", "--run-dir", str(self.run_dir))
+
+        # Mark both tasks DEV_DONE using compact JSON summaries (no verbose 04-*.md files)
+        for tid in ("TASK-01", "TASK-02"):
+            res = run_cli(
+                "update-task",
+                "--run-dir",
+                str(self.run_dir),
+                "--task-id",
+                tid,
+                "--status",
+                "DEV_DONE",
+                "--summary-json",
+                json.dumps({"summary": f"Implemented {tid} cleanly", "verification_exit_code": 0}),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        # next-ready-tasks signals INSPECTION_READY with can_use_fused_final_gate=True
+        sched = json.loads(run_cli("next-ready-tasks", "--run-dir", str(self.run_dir)).stdout)
+        self.assertEqual(sched["status"], "INSPECTION_READY")
+        self.assertTrue(sched["can_use_fused_final_gate"])
+
+        # Fused Final Gate atomically verifies tasks + marks QA_PASSED in one call
+        qa_res = json.loads(
+            run_cli(
+                "record-qa",
+                "--run-dir",
+                str(self.run_dir),
+                "--verdict",
+                "PASSED",
+                "--verify-tasks",
+                "TASK-01,TASK-02",
+                "--summary",
+                "Fused Inspector+Bomber gate passed.",
+            ).stdout
+        )
+        self.assertEqual(qa_res["action"], "PROCEED_TO_DEPLOY_OR_FINISH")
+        self.assertEqual(qa_res["fused_verified_tasks"], ["TASK-01", "TASK-02"])
+
+        # Deterministic Floater Short-Circuit when deploy_target == 'none'
+        dep_eval = json.loads(
+            run_cli(
+                "evaluate-deploy",
+                "--workspace",
+                str(self.workspace),
+                "--run-dir",
+                str(self.run_dir),
+            ).stdout
+        )
+        self.assertFalse(dep_eval["should_invoke_floater"])
+        self.assertTrue(dep_eval["short_circuited"])
+        self.assertEqual(dep_eval["verdict"], "SKIPPED")
+        self.assertEqual(dep_eval["action"], "FINALIZE_RUN")
+        self.assertTrue((self.run_dir / "07-floater-deploy-none.md").exists())
+
+        # Finalize renders compact JSON summaries cleanly in 08-final-summary.md
+        fin = json.loads(
+            run_cli("finalize-run", "--run-dir", str(self.run_dir), "--overwrite-summary").stdout
+        )
+        self.assertEqual(fin["status"], "COMPLETED")
+        summary_md = (self.run_dir / "08-final-summary.md").read_text(encoding="utf-8")
+        self.assertIn("Implemented TASK-01 cleanly", summary_md)
 
 
 if __name__ == "__main__":

@@ -152,6 +152,109 @@ class TestBomberAndAutoHealing(unittest.TestCase):
         self.assertEqual(hf_out["wave_number"], 2)
         self.assertEqual(hf_out["task_ids"], ["TASK-HF1"])
 
+    def test_regexp_exec_does_not_false_positive_while_eval_and_shell_exec_do(self) -> None:
+        self._write_verified_backlog()
+        src = self.workspace / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        # 1. Safe RegExp.exec() must pass with zero blocking findings
+        (src / "auth.py").write_text(
+            "const m = /^[a-z]+$/.exec(token);\nconst row = stmt.exec();\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [sys.executable, str(BOMBER_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads(res.stdout)
+        self.assertTrue(report["overall_passed"], f"Unexpected false positive: {report['security_findings']}")
+        self.assertEqual(report["blocking_security_findings_count"], 0)
+
+        # 2. Standalone eval() and child_process.exec() MUST still be flagged as HIGH blocking
+        (src / "auth.py").write_text(
+            "const out = eval(userInput);\nchild_process.exec(cmd);\n",
+            encoding="utf-8",
+        )
+        res2 = subprocess.run(
+            [sys.executable, str(BOMBER_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        report2 = json.loads(res2.stdout)
+        self.assertFalse(report2["overall_passed"])
+        rule_ids = {f["rule_id"] for f in report2["security_findings"]}
+        self.assertIn("CWE-94_UNSAFE_EVAL_EXEC", rule_ids)
+        self.assertIn("CWE-78_UNSAFE_SHELL_EXEC", rule_ids)
+
+    def test_parallel_qa_stages_execution_and_deterministic_order(self) -> None:
+        import time
+
+        backlog = {
+            "run_id": self.run_id,
+            "step": "03-backlog",
+            "spec_path": "docs/specs/sample.md",
+            "plan_path": f".lemmings/runs/{self.run_id}/02-implementation-plan.md",
+            "status": "ALL_VERIFIED",
+            "config": {
+                "max_task_retries": 3,
+                "max_qa_retries": 2,
+                "qa_commands": {
+                    "install": None,
+                    "lint": "python3 -c 'import time; time.sleep(0.35)'",
+                    "typecheck": "python3 -c 'import time; time.sleep(0.35)'",
+                    "unit_test": "python3 -c 'import time; time.sleep(0.35)'",
+                    "integration_test": None,
+                    "security_scan": None,
+                    "build": "python3 -c 'print(\"built\")'",
+                },
+                "deploy": {"enabled": False, "environment": "none"},
+            },
+            "waves": [
+                {
+                    "wave_number": 1,
+                    "title": "Wave 1",
+                    "isolation_mode": "inherit",
+                    "status": "VERIFIED",
+                    "tasks": [
+                        {
+                            "id": "TASK-01",
+                            "title": "Clean",
+                            "description": "Clean",
+                            "depends_on": [],
+                            "target_files": ["src/clean.py"],
+                            "test_files": [],
+                            "acceptance_criteria": ["ok"],
+                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "status": "VERIFIED",
+                            "attempts": 1,
+                        }
+                    ],
+                }
+            ],
+        }
+        (self.run_dir / "03-backlog.json").write_text(json.dumps(backlog, indent=2), encoding="utf-8")
+        src = self.workspace / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "clean.py").write_text("X = 1\n", encoding="utf-8")
+
+        t0 = time.monotonic()
+        res = subprocess.run(
+            [sys.executable, str(BOMBER_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads(res.stdout)
+        self.assertTrue(report["overall_passed"])
+        self.assertTrue(report["parallel_execution"])
+        self.assertEqual([r["stage"] for r in report["command_results"]], ["lint", "typecheck", "unit_test", "build"])
+        self.assertLess(elapsed, 1.0, f"Expected parallel QA phase, took {elapsed:.2f}s")
+
 
 if __name__ == "__main__":
     unittest.main()

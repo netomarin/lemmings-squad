@@ -63,6 +63,22 @@
           "minimum": 1,
           "default": 2
         },
+        "compact_reports": {
+          "type": "boolean",
+          "default": true
+        },
+        "model_tiering": {
+          "type": "object",
+          "properties": {
+            "scout": { "type": "string", "default": "flash" },
+            "builder_initial": { "type": "string", "default": "flash" },
+            "builder_retry": { "type": "string", "default": "pro" },
+            "builder_high_complexity": { "type": "string", "default": "pro" },
+            "inspector": { "type": "string", "default": "pro" },
+            "bomber": { "type": "string", "default": "pro" },
+            "floater": { "type": "string", "default": "flash" }
+          }
+        },
         "qa_commands": {
           "type": "object",
           "properties": {
@@ -197,6 +213,19 @@
                   "minimum": 0
                 },
                 "builder_report_file": {
+                  "type": ["string", "null"]
+                },
+                "builder_summary": {
+                  "type": ["object", "null"]
+                },
+                "complexity": {
+                  "type": "string",
+                  "enum": ["low", "medium", "high"]
+                },
+                "security_sensitive": {
+                  "type": "boolean"
+                },
+                "model": {
                   "type": ["string", "null"]
                 },
                 "inspector_history": {
