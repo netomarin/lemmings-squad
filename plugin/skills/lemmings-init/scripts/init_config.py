@@ -387,6 +387,7 @@ def discover_project_config(workspace: Path) -> Dict[str, Any]:
     project_name = workspace.name
     stack = "generic"
     qa = {
+        "cerberus_gate": "auto",
         "install_cmd": "",
         "lint_cmd": "",
         "typecheck_cmd": "",
@@ -489,6 +490,18 @@ def discover_project_config(workspace: Path) -> Dict[str, Any]:
             "max_parallel_builders": 4,
             "max_task_retries": 3,
             "max_qa_retries": 2,
+            "compact_reports": True,
+            "scheduler": "dag_ready_queue",
+            "collision_policy": "auto_partition",
+            "model_tiering": {
+                "scout": "flash",
+                "builder_initial": "flash",
+                "builder_retry": "pro",
+                "builder_high_complexity": "pro",
+                "inspector": "pro",
+                "bomber": "pro",
+                "floater": "flash",
+            },
             "default_approval_mode": "manual",
         },
         "qa": qa,
@@ -636,6 +649,7 @@ def render_yaml(cfg: Dict[str, Any]) -> str:
       command: "{envs['production'].get('command', '')}"
       smoke_test_cmd: "{envs['production'].get('smoke_test_cmd', '')}"
 """
+    mt = ex.get("model_tiering", {}) or {}
     return f"""version: {cfg['version']}
 project_name: "{cfg['project_name']}"
 
@@ -643,9 +657,21 @@ execution:
   max_parallel_builders: {ex['max_parallel_builders']}
   max_task_retries: {ex['max_task_retries']}
   max_qa_retries: {ex['max_qa_retries']}
+  compact_reports: {str(ex.get('compact_reports', True)).lower()}
+  scheduler: "{ex.get('scheduler', 'dag_ready_queue')}" # dag_ready_queue | wave_barrier
+  collision_policy: "{ex.get('collision_policy', 'auto_partition')}" # auto_partition | reject | share
+  model_tiering:
+    scout: "{mt.get('scout', 'flash')}"
+    builder_initial: "{mt.get('builder_initial', 'flash')}"
+    builder_retry: "{mt.get('builder_retry', 'pro')}"
+    builder_high_complexity: "{mt.get('builder_high_complexity', 'pro')}"
+    inspector: "{mt.get('inspector', 'pro')}"
+    bomber: "{mt.get('bomber', 'pro')}"
+    floater: "{mt.get('floater', 'flash')}"
   default_approval_mode: "{ex['default_approval_mode']}" # manual | auto
 
 qa:
+  cerberus_gate: "{qa.get('cerberus_gate', 'auto')}" # auto | enabled | disabled
   install_cmd: "{qa['install_cmd']}"
   lint_cmd: "{qa['lint_cmd']}"
   typecheck_cmd: "{qa['typecheck_cmd']}"

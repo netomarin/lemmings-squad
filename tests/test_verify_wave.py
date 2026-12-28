@@ -456,6 +456,79 @@ class TestVerifyWave(unittest.TestCase):
         report2 = json.loads(res2.stdout)
         self.assertTrue(len(report2["baseline_warnings"]) >= 1)
 
+    def test_utf8_accented_filenames_and_path_traversal_defense_in_depth(self) -> None:
+        # REL-02 regression: accented UTF-8 filenames in git must not trigger false ownership violations
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.workspace, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=self.workspace, check=True)
+        subprocess.run(["git", "config", "user.name", "Dev"], cwd=self.workspace, check=True)
+        src_dir = self.workspace / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        accent_file = src_dir / "relatório.py"
+        accent_file.write_text("# TODO: legacy\ndef gerar():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.workspace, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init utf8"], cwd=self.workspace, check=True, capture_output=True)
+
+        accent_file.write_text("# TODO: legacy\ndef gerar():\n    return 2\n", encoding="utf-8")
+        backlog = {
+            "run_id": self.run_id,
+            "step": "03-backlog",
+            "spec_path": "docs/specs/utf8.md",
+            "plan_path": f".lemmings/runs/{self.run_id}/02-implementation-plan.md",
+            "status": "IN_PROGRESS",
+            "config": {
+                "max_task_retries": 3,
+                "max_qa_retries": 2,
+                "qa_commands": {},
+                "deploy": {"enabled": False, "environment": "none"},
+            },
+            "waves": [
+                {
+                    "wave_number": 1,
+                    "title": "Wave 1",
+                    "isolation_mode": "inherit",
+                    "status": "DEV_DONE",
+                    "tasks": [
+                        {
+                            "id": "TASK-01",
+                            "title": "Relatório",
+                            "description": "Update relatório",
+                            "depends_on": [],
+                            "target_files": ["src/relatório.py"],
+                            "test_files": [],
+                            "acceptance_criteria": ["ok"],
+                            "verification_cmd": "python3 -c 'exit(0)'",
+                            "status": "DEV_DONE",
+                            "attempts": 0,
+                        }
+                    ],
+                }
+            ],
+        }
+        (self.run_dir / "03-backlog.json").write_text(json.dumps(backlog, indent=2, ensure_ascii=False), encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, str(VERIFY_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--wave", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads(res.stdout)
+        self.assertEqual(report["ownership_violations"], [])
+        self.assertEqual(report["tasks"][0]["scan_modes"]["src/relatório.py"], "git_diff")
+        self.assertTrue(report["all_deterministic_checks_passed"])
+
+        # SEC-04 regression: direct invocation with path traversal in target_files must fail loudly
+        backlog["waves"][0]["tasks"][0]["target_files"] = ["../../etc/passwd"]
+        (self.run_dir / "03-backlog.json").write_text(json.dumps(backlog, indent=2), encoding="utf-8")
+        bad = subprocess.run(
+            [sys.executable, str(VERIFY_SCRIPT), "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--wave", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Security violation", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

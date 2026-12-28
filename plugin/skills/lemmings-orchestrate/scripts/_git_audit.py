@@ -19,10 +19,19 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
+def resolve_safe_workspace_file(workspace: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` inside `workspace` and reject any path-traversal escape."""
+    ws_root = workspace.resolve()
+    abs_p = (ws_root / rel_path).resolve()
+    if not abs_p.is_relative_to(ws_root):
+        raise ValueError(f"Security violation: path '{rel_path}' escapes workspace root '{ws_root}'.")
+    return abs_p
+
+
 def run_git(workspace: Path, args: List[str], timeout_sec: int = 15) -> Tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.quotepath=false", *args],
             cwd=str(workspace),
             capture_output=True,
             text=True,

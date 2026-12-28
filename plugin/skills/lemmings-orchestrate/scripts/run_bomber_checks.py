@@ -232,9 +232,11 @@ def scan_files_for_vulnerabilities(
     scan_modes: Dict[str, str] = {}
     sorted_files = sorted(str(f).replace("\\", "/") for f in rel_files)
 
-    existing_files = [
-        f for f in sorted_files if (workspace / f).resolve().exists() and (workspace / f).resolve().is_file()
-    ]
+    existing_files: List[str] = []
+    for f in sorted_files:
+        abs_p = _git_audit.resolve_safe_workspace_file(workspace, f)
+        if abs_p.exists() and abs_p.is_file():
+            existing_files.append(f)
     git_available = _git_audit.is_git_repo(workspace)
     resolved_ref = _git_audit.resolve_git_ref(workspace, baseline_commit) if git_available else None
     batched_diffs = _git_audit.batch_get_git_added_lines(
@@ -246,7 +248,7 @@ def scan_files_for_vulnerabilities(
     )
 
     for rel_path in existing_files:
-        abs_path = (workspace / rel_path).resolve()
+        abs_path = _git_audit.resolve_safe_workspace_file(workspace, rel_path)
         diff_lines = batched_diffs.get(rel_path)
         if diff_lines is not None:
             scan_modes[rel_path] = "git_diff"

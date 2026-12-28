@@ -74,7 +74,7 @@ def scan_file_with_precomputed_diff(
     if diff_lines is not None:
         return "git_diff", scan_lines_for_antipatterns(diff_lines)
 
-    file_path = (workspace / rel_path).resolve()
+    file_path = _git_audit.resolve_safe_workspace_file(workspace, rel_path)
     try:
         raw_lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception as exc:
@@ -190,7 +190,7 @@ def audit_wave(
     for task in tasks_to_audit:
         for rel_path in task.get("target_files", []):
             norm_p = str(rel_path).replace("\\", "/")
-            abs_p = (workspace / norm_p).resolve()
+            abs_p = _git_audit.resolve_safe_workspace_file(workspace, norm_p)
             if abs_p.exists() and abs_p.is_file() and norm_p not in all_target_files_existing:
                 all_target_files_existing.append(norm_p)
 
@@ -234,7 +234,7 @@ def audit_wave(
         scan_modes: Dict[str, str] = {}
 
         for rel_path in target_files + test_files:
-            abs_p = (workspace / rel_path).resolve()
+            abs_p = _git_audit.resolve_safe_workspace_file(workspace, rel_path)
             if not abs_p.exists():
                 missing_files.append(rel_path)
             elif abs_p.is_file() and abs_p.stat().st_size == 0:
@@ -242,7 +242,7 @@ def audit_wave(
 
         for rel_path in target_files:
             norm_p = str(rel_path).replace("\\", "/")
-            abs_p = (workspace / norm_p).resolve()
+            abs_p = _git_audit.resolve_safe_workspace_file(workspace, norm_p)
             if abs_p.exists() and abs_p.is_file():
                 mode, hits = scan_file_with_precomputed_diff(
                     workspace, norm_p, batched_diffs.get(norm_p)
